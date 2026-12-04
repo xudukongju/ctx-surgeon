@@ -305,7 +305,7 @@ export function createAppServer(options = {}) {
         }
 
         if (pathname === '/api/health' && method === 'GET') {
-          return sendJson(res, 200, { ok: true, service: 'ctx-surgeon', version: '0.1.0' });
+          return sendJson(res, 200, { ok: true, service: 'ctx-surgeon', version: '0.1.1' });
         }
 
         if (pathname === '/api/sessions' && method === 'GET') {

@@ -1,6 +1,6 @@
 {
   "name": "ctx-surgeon",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local context X-Ray, surgical JSONL session trimmer, and cross-agent handoff workbench for Claude Code, Codex CLI, and Kiki.",
   "type": "module",
   "license": "MIT",
@@ -45,7 +45,7 @@
   ],
   "scripts": {
     "start": "node ./bin/ctx-surgeon.mjs ui",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test",
     "smoke": "node ./bin/ctx-surgeon.mjs --help"
   }
 }

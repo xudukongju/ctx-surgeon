@@ -21,7 +21,7 @@ const c = {
 };
 
 function printHelp() {
-  console.log(`${c.bold('ctx-surgeon')} v0.1.0 — Local Context X-Ray, Surgical Trimmer & Cross-Agent Handoff
+  console.log(`${c.bold('ctx-surgeon')} v0.1.1 — Local Context X-Ray, Surgical Trimmer & Cross-Agent Handoff
 
 ${c.bold('Usage:')}
   ctx-surgeon [ui] [--port 4318] [--dir <path>] [--no-open]
@@ -327,7 +327,7 @@ async function runArchive(argv) {
 async function main() {
   const rawArgs = process.argv.slice(2);
   if (rawArgs.includes('--version') || rawArgs.includes('-v')) {
-    console.log('0.1.0');
+    console.log('0.1.1');
     return;
   }
 
