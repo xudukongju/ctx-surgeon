@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ctx-surgeon — Local Context X-Ray &amp; Surgical Trimmer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="16" height="16" rx="3.5" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M5.5 14.5L14.5 5.5M11 5.5H14.5V9" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="6.5" cy="6.5" r="1.25" fill="var(--danger)"/>
+        </svg>
+        <span class="brand-name">ctx-surgeon</span>
+        <span class="brand-tag">127.0.0.1</span>
+      </div>
+
+      <nav class="source-filter" role="tablist" aria-label="Agent Source">
+        <button class="seg-btn active" data-agent="all" role="tab" aria-selected="true">All</button>
+        <button class="seg-btn" data-agent="claude" role="tab" aria-selected="false">Claude</button>
+        <button class="seg-btn" data-agent="codex" role="tab" aria-selected="false">Codex</button>
+        <button class="seg-btn" data-agent="kiki" role="tab" aria-selected="false">Kiki</button>
+      </nav>
+
+      <div class="session-picker-wrap">
+        <select id="sessionSelect" class="session-select" aria-label="Select local session">
+          <option value="">Scanning local sessions…</option>
+        </select>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="demoBtn" class="btn btn-subtle" type="button">Load Demo</button>
+        <button id="themeBtn" class="btn btn-ghost" type="button" aria-label="Toggle color theme">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Empty / Initial State -->
+    <section id="emptyState" class="empty-card hidden">
+      <h1 class="empty-title">No local sessions found</h1>
+      <p class="empty-copy">Run Claude Code, Codex CLI, or Kiki locally, or load a sanitized sample to inspect the surgical workflow.</p>
+      <button id="emptyDemoBtn" class="btn btn-primary" type="button">Load Demo Session</button>
+    </section>
+
+    <!-- Active Diagnostic Workspace -->
+    <div id="studioView" class="studio hidden">
+      <!-- Upper Protagonist: Context X-Ray Flame Bar -->
+      <section class="panel xray-panel" aria-label="Context X-Ray">
+        <div class="panel-head">
+          <div class="xray-identity">
+            <span id="metaAgent" class="badge badge-neutral">claude</span>
+            <h1 id="metaTitle" class="session-title">Session X-Ray</h1>
+            <span id="metaModel" class="mono-muted"></span>
+          </div>
+          <div class="xray-kpis">
+            <div class="kpi">
+              <span class="kpi-label">Context</span>
+              <span id="kpiTotal" class="kpi-value mono">0</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Tool Output</span>
+              <span id="kpiToolShare" class="kpi-value mono">0%</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Bloat Targets</span>
+              <span id="kpiBloatCount" class="kpi-value mono danger-text">0</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Cliffs</span>
+              <span id="kpiCliffCount" class="kpi-value mono">0</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">Parsed</span>
+              <span id="kpiParseMs" class="kpi-value mono muted-text">0ms</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="flame-stage">
+          <div id="flameBar" class="flame-bar" role="region" aria-label="Context timeline flame bar"></div>
+          <div id="flameCliffs" class="flame-cliffs" aria-hidden="true"></div>
+          <div id="flameTooltip" class="flame-tooltip hidden" role="tooltip"></div>
+        </div>
+
+        <div class="breakdown-strip" id="breakdownStrip"></div>
+      </section>
+
+      <!-- Lower Dual-Column Operating Table -->
+      <div class="operating-grid">
+        <!-- Left: Surgical Checklist -->
+        <section class="panel targets-panel" aria-label="Surgical target list">
+          <div class="panel-head targets-head">
+            <div class="tab-group" role="tablist">
+              <button class="tab-btn active" data-tab="bloat" role="tab">
+                Bloat Targets <span id="tabCountBloat" class="tab-count mono">0</span>
+              </button>
+              <button class="tab-btn" data-tab="repeated" role="tab">
+                Repeated Reads <span id="tabCountRepeated" class="tab-count mono">0</span>
+              </button>
+              <button class="tab-btn" data-tab="all" role="tab">
+                All Turns <span id="tabCountAll" class="tab-count mono">0</span>
+              </button>
+            </div>
+            <div class="quick-actions">
+              <button id="selectGiantBtn" class="btn btn-xs btn-subtle" type="button">Select &gt;5K Tool Outputs</button>
+              <button id="selectRepeatedBtn" class="btn btn-xs btn-subtle" type="button">Select Repeated</button>
+              <button id="clearSelectionBtn" class="btn btn-xs btn-ghost" type="button">Clear</button>
+            </div>
+          </div>
+
+          <div id="targetList" class="target-list"></div>
+        </section>
+
+        <!-- Right: Live Budget Meter & Execution Console -->
+        <aside class="panel console-panel" aria-label="Trim budget and actions">
+          <div class="panel-head">
+            <h2 class="panel-title">Trim Budget</h2>
+            <span id="selectedBadge" class="mono-muted">0 selected</span>
+          </div>
+
+          <div class="budget-hero">
+            <div class="budget-numbers">
+              <div class="budget-col">
+                <span class="budget-label">Before</span>
+                <span id="budgetBefore" class="budget-val mono">0</span>
+              </div>
+              <span class="budget-arrow" aria-hidden="true">&rarr;</span>
+              <div class="budget-col">
+                <span class="budget-label">After</span>
+                <span id="budgetAfter" class="budget-val mono">0</span>
+              </div>
+              <div class="budget-delta-wrap">
+                <span id="budgetDelta" class="budget-delta mono">-0.0%</span>
+              </div>
+            </div>
+
+            <div class="meter-stack">
+              <div class="meter-row">
+                <span class="meter-tag">Before</span>
+                <div class="meter-track"><div class="meter-fill meter-before" style="width: 100%"></div></div>
+              </div>
+              <div class="meter-row">
+                <span class="meter-tag">After</span>
+                <div class="meter-track"><div id="meterAfterFill" class="meter-fill meter-after" style="width: 100%"></div></div>
+              </div>
+            </div>
+
+            <div id="budgetSavingsNote" class="budget-sub mono-muted">Select targets on the left to simulate recovery.</div>
+          </div>
+
+          <div id="capabilityNotice" class="capability-notice hidden"></div>
+
+          <div class="action-stack">
+            <button id="forkBtn" class="btn btn-primary btn-block" type="button">Fork Clean Session</button>
+            <button id="handoffBtn" class="btn btn-secondary btn-block" type="button">Export Handoff Pack</button>
+            <button id="archiveBtn" class="btn btn-subtle btn-block" type="button">Archive Snapshot</button>
+          </div>
+
+          <div id="receiptBox" class="receipt-box hidden" aria-live="polite"></div>
+        </aside>
+      </div>
+    </div>
+  </main>
+
+  <!-- Handoff Preview Drawer -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="handoffDrawer" class="drawer hidden" aria-label="Handoff Pack Preview">
+    <div class="drawer-head">
+      <div>
+        <h2 class="drawer-title">Handoff Pack</h2>
+        <div id="handoffStats" class="mono-muted"></div>
+      </div>
+      <button id="closeDrawerBtn" class="btn btn-ghost btn-xs" type="button">Close</button>
+    </div>
+
+    <div class="drawer-toolbar">
+      <div class="source-filter" id="handoffTargetTabs">
+        <button class="seg-btn active" data-to="claude" type="button">Claude</button>
+        <button class="seg-btn" data-to="codex" type="button">Codex</button>
+        <button class="seg-btn" data-to="markdown" type="button">Markdown</button>
+      </div>
+      <div class="drawer-actions">
+        <button id="copyHandoffBtn" class="btn btn-primary btn-xs" type="button">Copy Pack</button>
+        <button id="downloadHandoffBtn" class="btn btn-subtle btn-xs" type="button">Download .md</button>
+      </div>
+    </div>
+
+    <pre id="handoffPreview" class="handoff-pre"></pre>
+  </aside>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,51 @@
+{
+  "name": "ctx-surgeon",
+  "version": "0.1.0",
+  "description": "Local context X-Ray, surgical JSONL session trimmer, and cross-agent handoff workbench for Claude Code, Codex CLI, and Kiki.",
+  "type": "module",
+  "license": "MIT",
+  "author": "xudukongju",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xudukongju/ctx-surgeon.git"
+  },
+  "homepage": "https://github.com/xudukongju/ctx-surgeon#readme",
+  "bugs": {
+    "url": "https://github.com/xudukongju/ctx-surgeon/issues"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "codex-cli",
+    "kiki",
+    "context-window",
+    "context-rot",
+    "jsonl",
+    "tokens",
+    "handoff",
+    "developer-tools",
+    "cli",
+    "local-first"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "ctx-surgeon": "./bin/ctx-surgeon.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "scripts": {
+    "start": "node ./bin/ctx-surgeon.mjs ui",
+    "test": "node --test test/*.test.mjs",
+    "smoke": "node ./bin/ctx-surgeon.mjs --help"
+  }
+}
