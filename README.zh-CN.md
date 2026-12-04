@@ -4,6 +4,8 @@
 
 100% 本地运行（仅监听 `127.0.0.1`）· 零 API Key · 零云端上传 · 零运行时 npm 依赖 · 纯 Node.js ≥20 ESM
 
+[![npm version](https://img.shields.io/npm/v/ctx-surgeon.svg)](https://www.npmjs.com/package/ctx-surgeon) [![CI](https://github.com/xudukongju/ctx-surgeon/actions/workflows/ci.yml/badge.svg)](https://github.com/xudukongju/ctx-surgeon/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
 [English README](./README.md)
 
 ![ctx-surgeon 本地 Context X 光手术台预览](./docs/preview-light.png)
@@ -24,14 +26,14 @@
 
 ## 30 秒快速上手
 
-只需 Node.js ≥20，直接从 GitHub 一行运行（零依赖、免编译）：
+只需 Node.js ≥20，直接通过 `npx` 一行运行（零依赖、免编译）：
 
 ```bash
 # 1. 启动本地可视化手术台（仅绑定 127.0.0.1）
-npx github:xudukongju/ctx-surgeon
+npx ctx-surgeon
 
 # 或全局安装一次，之后直接使用短命令 `ctx-surgeon`：
-npm install -g github:xudukongju/ctx-surgeon
+npm install -g ctx-surgeon
 
 # 2. 扫描本机所有 Claude Code / Codex CLI / Kiki 会话
 ctx-surgeon scan --limit 20
@@ -49,7 +51,7 @@ ctx-surgeon handoff ~/.codex/sessions/2026/.../rollout-*.jsonl --to claude --out
 ctx-surgeon archive ~/.claude/projects/<project>/<session-id>.jsonl
 ```
 
-本机暂时没有会话日志？运行 `npx github:xudukongju/ctx-surgeon` 后点击顶栏 **Load Demo**，5 秒即可体验完整的火焰条、毒瘤勾选、实时预算对比与接力包预览。
+本机暂时没有会话日志？运行 `npx ctx-surgeon` 后点击顶栏 **Load Demo**，5 秒即可体验完整的火焰条、毒瘤勾选、实时预算对比与接力包预览。
 
 ---
 

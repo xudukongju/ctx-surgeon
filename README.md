@@ -4,6 +4,8 @@
 
 `127.0.0.1` only · Zero API keys · Zero cloud uploads · Zero runtime npm dependencies · Pure Node.js ≥20 ESM
 
+[![npm version](https://img.shields.io/npm/v/ctx-surgeon.svg)](https://www.npmjs.com/package/ctx-surgeon) [![CI](https://github.com/xudukongju/ctx-surgeon/actions/workflows/ci.yml/badge.svg)](https://github.com/xudukongju/ctx-surgeon/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+
 [中文文档](./README.zh-CN.md)
 
 ![ctx-surgeon local context X-Ray workbench](./docs/preview-light.png)
@@ -24,14 +26,14 @@ Long agentic coding sessions degrade well before hitting the nominal context win
 
 ## 30-Second Quick Start
 
-Run directly from GitHub with Node.js ≥20 (no build step, zero npm dependencies):
+Run directly via `npx` with Node.js ≥20 (no build step, zero runtime npm dependencies):
 
 ```bash
 # 1. Launch the local visual workbench (binds strictly to 127.0.0.1)
-npx github:xudukongju/ctx-surgeon
+npx ctx-surgeon
 
 # Or install globally once to use the short `ctx-surgeon` command:
-npm install -g github:xudukongju/ctx-surgeon
+npm install -g ctx-surgeon
 
 # 2. Scan all local Claude Code, Codex CLI, and Kiki sessions
 ctx-surgeon scan --limit 20
@@ -49,7 +51,7 @@ ctx-surgeon handoff ~/.codex/sessions/2026/.../rollout-*.jsonl --to claude --out
 ctx-surgeon archive ~/.claude/projects/<project>/<session-id>.jsonl
 ```
 
-No sessions on disk yet? Launch `npx github:xudukongju/ctx-surgeon` and click **Load Demo** in the top bar to test the full X-Ray, flame bar, live budget simulator, and Handoff drawer in 5 seconds.
+No sessions on disk yet? Launch `npx ctx-surgeon` and click **Load Demo** in the top bar to test the full X-Ray, flame bar, live budget simulator, and Handoff drawer in 5 seconds.
 
 ---
 
