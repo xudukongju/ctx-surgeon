@@ -5,7 +5,7 @@ import { parseCodexSession, peekCodexSession, writeTrimmedCodexSession, buildCod
 import { parseKikiSession, peekKikiSession } from './kiki.mjs';
 
 const CODEX_HEAD_PATTERN = /"type"\s*:\s*"(?:session_meta|response_item|turn_context|token_usage_record|compacted|event_msg)"/;
-const KIKI_HEAD_PATTERN = /"type"\s*:\s*"(?:runtime\.set_binding|profile\.bind|context\.append_message|context\.append_loop_event|TurnBegin|StepBegin)"|"(?:wire_version|protocol_version)"\s*:/;
+const KIKI_HEAD_PATTERN = /"type"\s*:\s*"(?:runtime\.set_binding|profile\.bind|context\.append_message|context\.append_loop_event|TurnBegin|StepBegin|StatusUpdate|CompactionBegin|usage\.record|llm\.request)"|"(?:wire_version|protocol_version)"\s*:/;
 const CLAUDE_HEAD_PATTERN = /"type"\s*:\s*"(?:user|assistant|system|summary)"/;
 const CLAUDE_META_PATTERN = /"(?:sessionId|parentUuid|uuid)"\s*:/;
 

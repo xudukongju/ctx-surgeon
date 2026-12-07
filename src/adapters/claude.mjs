@@ -80,14 +80,18 @@ export async function parseClaudeSession(filePath) {
   const stat = await fs.promises.stat(filePath);
   const events = [];
   const compactions = [];
+  const usageTurns = [];
+  const usageTurnByMsgId = new Map();
   const modifiedFiles = new Set();
   const toolCallMeta = new Map(); // tool_use_id -> { toolName, readPaths, writePaths }
 
   let sessionId = null;
   let cwd = null;
   let model = null;
+  let currentModel = null;
   let startedAt = null;
   let endedAt = null;
+  let pendingCompaction = false;
 
   const reportedUsage = {
     inputTokens: 0,
@@ -145,6 +149,7 @@ export async function parseClaudeSession(filePath) {
         tokensAfter: tokens,
         summaryPreview: makeSafePreview(text, 200)
       });
+      pendingCompaction = true;
       return;
     }
 
@@ -184,6 +189,7 @@ export async function parseClaudeSession(filePath) {
           tokensAfter: null,
           summaryPreview: makeSafePreview(text || `compact_boundary (${obj.compactMetadata?.trigger || 'auto'})`, 200)
         });
+        pendingCompaction = true;
       }
       return;
     }
@@ -193,23 +199,62 @@ export async function parseClaudeSession(filePath) {
     }
 
     const msg = obj.message || {};
-    if (!model && msg.model) model = msg.model;
+    if (msg.model) {
+      if (!model) model = msg.model;
+      currentModel = msg.model;
+    }
+
+    const content = msg.content;
+    const msgHasThinking = Array.isArray(content) && content.some((b) => b && typeof b === 'object' && b.type === 'thinking');
 
     if (msg.usage && typeof msg.usage === 'object') {
       const u = msg.usage;
-      const inp = Number(u.input_tokens) || 0;
-      const out = Number(u.output_tokens) || 0;
-      const cacheRead = Number(u.cache_read_input_tokens) || 0;
-      const cacheWrite = Number(u.cache_creation_input_tokens) || 0;
+      const inp = Math.max(0, Number(u.input_tokens) || 0);
+      const out = Math.max(0, Number(u.output_tokens) || 0);
+      const cacheRead = Math.max(0, Number(u.cache_read_input_tokens) || 0);
+      const cacheWrite = Math.max(0, Number(u.cache_creation_input_tokens) || 0);
+      const totalInput = inp + cacheRead + cacheWrite;
+
       reportedUsage.inputTokens += inp;
       reportedUsage.outputTokens += out;
       reportedUsage.cacheReadTokens += cacheRead;
       reportedUsage.cacheWriteTokens += cacheWrite;
-      reportedUsage.lastContextTokens = inp + cacheRead + cacheWrite;
+      reportedUsage.lastContextTokens = totalInput;
       reportedUsage.samples++;
-    }
 
-    const content = msg.content;
+      if (totalInput > 0 || out > 0) {
+        const msgId = typeof msg.id === 'string' && msg.id.length > 0 ? msg.id : null;
+        if (msgId && usageTurnByMsgId.has(msgId)) {
+          const prevTurn = usageTurns[usageTurnByMsgId.get(msgId)];
+          prevTurn.uncachedInput = Math.max(prevTurn.uncachedInput, inp);
+          prevTurn.cacheRead = Math.max(prevTurn.cacheRead, cacheRead);
+          prevTurn.cacheCreation = Math.max(prevTurn.cacheCreation, cacheWrite);
+          prevTurn.output = Math.max(prevTurn.output, out);
+          prevTurn.totalInput = prevTurn.uncachedInput + prevTurn.cacheRead + prevTurn.cacheCreation;
+          prevTurn.hasThinking = prevTurn.hasThinking || msgHasThinking;
+          if (obj.timestamp) prevTurn.timestamp = obj.timestamp;
+          if (currentModel) prevTurn.model = currentModel;
+        } else {
+          const turn = {
+            turnIndex: usageTurns.length + 1,
+            lineNumber,
+            timestamp: obj.timestamp || null,
+            model: msg.model || currentModel || model || null,
+            uncachedInput: inp,
+            cacheRead,
+            cacheCreation: cacheWrite,
+            output: out,
+            totalInput,
+            hadCompactionBefore: pendingCompaction,
+            hasThinking: msgHasThinking,
+            source: 'claude.usage'
+          };
+          if (msgId) usageTurnByMsgId.set(msgId, usageTurns.length);
+          usageTurns.push(turn);
+          pendingCompaction = false;
+        }
+      }
+    }
     if (typeof content === 'string') {
       const tokens = estimateTokens(content);
       const trimmed = content.trimStart().startsWith('[ctx-surgeon trimmed:');
@@ -366,6 +411,7 @@ export async function parseClaudeSession(filePath) {
     invalidLines,
     capabilities: { ...CLAUDE_CAPABILITIES },
     reportedUsage,
+    usageTurns,
     events,
     compactions,
     modifiedFiles: [...modifiedFiles]

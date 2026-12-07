@@ -55,6 +55,11 @@ const REDACTION_RULES = [
     replacement: '$1[REDACTED:COOKIE]'
   },
   {
+    name: 'url-credentials',
+    pattern: /([a-z][a-z0-9+.-]*:\/\/)([^:\s/@"'<>]+):([^@\s/"'<>]+)@/gi,
+    replacement: '$1[REDACTED:URL_CREDS]@'
+  },
+  {
     name: 'auth-env-kv',
     pattern: /\b((?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|DB_PASSWORD|DATABASE_URL|SESSION_COOKIE|CSRF_TOKEN)\s*[:=]\s*["']?)([^\s"'`,;]{8,})(["']?)/gi,
     replacement: '$1[REDACTED:SECRET]$3'
@@ -117,4 +122,123 @@ export function makeSafePreview(text, maxChars = 220) {
   const cleaned = redactSecrets(slice).replace(/\s+/g, ' ').trim();
   if (cleaned.length <= maxChars) return cleaned;
   return `${cleaned.slice(0, maxChars - 1)}…`;
+}
+
+/**
+ * Strict HTML entity escaping for safe static HTML/SVG interpolation.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/`/g, '&#96;');
+}
+
+/**
+ * Anonymize filesystem paths for safe external sharing:
+ * - Replaces explicit cwd prefix with `~/workspace`
+ * - Replaces `/Users/<name>/...`, `/home/<name>/...`, `C:\Users\<name>\...` with `~/...`
+ * - Collapses deep absolute paths outside home/workspace to `…/<parent>/<basename>`
+ *
+ * @param {string | null | undefined} rawPath
+ * @param {{ cwd?: string | null, homeDir?: string | null, compact?: boolean }} [options]
+ * @returns {string}
+ */
+export function anonymizePath(rawPath, options = {}) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  let normalized = redactSecrets(rawPath).trim();
+  if (!normalized) return '';
+
+  const cwd = typeof options.cwd === 'string' && options.cwd.trim() ? options.cwd.trim() : null;
+  const homeDir = typeof options.homeDir === 'string' && options.homeDir.trim() ? options.homeDir.trim() : null;
+
+  const toSlash = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normSlash = toSlash(normalized);
+
+  if (cwd) {
+    const cwdSlash = toSlash(cwd);
+    if (normSlash === cwdSlash) return '~/workspace';
+    if (normSlash.startsWith(`${cwdSlash}/`)) {
+      return `~/workspace/${normSlash.slice(cwdSlash.length + 1)}`;
+    }
+  }
+
+  if (homeDir) {
+    const homeSlash = toSlash(homeDir);
+    if (normSlash === homeSlash) return '~';
+    if (normSlash.startsWith(`${homeSlash}/`)) {
+      return `~/${normSlash.slice(homeSlash.length + 1)}`;
+    }
+  }
+
+  // Generic OS home-directory scrubbing (macOS, Linux, Windows)
+  normalized = normSlash
+    .replace(/^\/Users\/[^/]+(?=\/|$)/, '~')
+    .replace(/^\/home\/[^/]+(?=\/|$)/, '~')
+    .replace(/^[A-Za-z]:\/Users\/[^/]+(?=\/|$)/, '~');
+
+  if (options.compact && normalized.startsWith('/')) {
+    const parts = normalized.split('/').filter(Boolean);
+    if (parts.length > 2) {
+      return `…/${parts.slice(-2).join('/')}`;
+    }
+  }
+
+  return normalized;
+}
+
+/**
+ * Anonymize free-form metadata text (session labels, notes, paths) for shareable reports:
+ * scrubs secrets, URL credentials, home/workspace paths, email addresses, and long hex/base64 blobs.
+ *
+ * @param {string | null | undefined} text
+ * @param {{ cwd?: string | null, homeDir?: string | null }} [options]
+ * @returns {string}
+ */
+export function anonymizeText(text, options = {}) {
+  if (!text || typeof text !== 'string') return '';
+  let out = redactSecrets(text);
+
+  if (options.cwd && typeof options.cwd === 'string' && options.cwd.length > 1) {
+    const cwdPosix = options.cwd.replace(/\\/g, '/').replace(/\/+$/, '');
+    const cwdWin = cwdPosix.replace(/\//g, '\\');
+    out = out.split(options.cwd).join('~/workspace');
+    if (cwdPosix !== options.cwd) out = out.split(cwdPosix).join('~/workspace');
+    if (cwdWin !== options.cwd) out = out.split(cwdWin).join('~/workspace');
+  }
+
+  if (options.homeDir && typeof options.homeDir === 'string' && options.homeDir.length > 1) {
+    const homePosix = options.homeDir.replace(/\\/g, '/').replace(/\/+$/, '');
+    out = out.split(options.homeDir).join('~');
+    if (homePosix !== options.homeDir) out = out.split(homePosix).join('~');
+  }
+
+  // Scrub macOS / Linux / Windows user home paths inside strings
+  out = out
+    .replace(/\/Users\/[^/\s"'`<>]+/g, '~')
+    .replace(/\/home\/[^/\s"'`<>]+/g, '~')
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"'`<>]+/g, '~')
+    .replace(/[A-Za-z]:\/Users\/[^/\s"'`<>]+/g, '~');
+
+  // Scrub email addresses
+  out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED:EMAIL]');
+
+  // Scrub standalone high-entropy hex (>=40 chars) and base64-like (>=48 chars with mixed classes) tokens
+  out = out.replace(/\b[0-9a-fA-F]{40,}\b/g, '[REDACTED:HEX]');
+  out = out.replace(/(?<![A-Za-z0-9_./:-])[A-Za-z0-9+/=_-]{48,}(?![A-Za-z0-9_./:-])/g, (tok) => {
+    const hasUpper = /[A-Z]/.test(tok);
+    const hasLower = /[a-z]/.test(tok);
+    const hasDigit = /[0-9]/.test(tok);
+    if ((hasUpper && hasLower && hasDigit) || tok.endsWith('==')) {
+      return '[REDACTED:TOKEN]';
+    }
+    return tok;
+  });
+
+  return out;
 }

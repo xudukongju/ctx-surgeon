@@ -1,4 +1,5 @@
 import { parseSession } from '../adapters/index.mjs';
+import { analyzeCacheCliffs } from './cache.mjs';
 
 export const DEFAULT_GIANT_THRESHOLD = 5000;
 export const DEFAULT_REPEATED_READ_MIN = 3;
@@ -167,6 +168,7 @@ export async function analyzeSession(input, options = {}) {
   }, 0);
 
   const timeline = buildFlameTimeline(annotatedEvents, totalTokens);
+  const cacheAutopsy = analyzeCacheCliffs(session);
   const parseMs = Math.round(performance.now() - t0);
 
   return {
@@ -187,6 +189,7 @@ export async function analyzeSession(input, options = {}) {
     },
     capabilities: session.capabilities,
     reportedUsage: session.reportedUsage,
+    cacheAutopsy,
     thresholds: {
       giantToolOutput: giantThreshold,
       repeatedReadMin

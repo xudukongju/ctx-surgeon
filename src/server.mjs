@@ -6,9 +6,13 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { discoverSessions, getDefaultAgentRoots } from './discovery.mjs';
 import { analyzeSession, simulateTrim } from './engine/analyzer.mjs';
+import { scanTurn0Preflight } from './engine/preflight.mjs';
+import { generateHtmlReport } from './engine/report.mjs';
 import { forkCleanSession, archiveSnapshot } from './engine/surgeon.mjs';
 import { generateHandoffPack } from './engine/handoff.mjs';
 import { buildDemoReport } from './utils/demo.mjs';
+
+const SERVER_VERSION = '0.2.0';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = fs.realpathSync(path.join(__dirname, 'ui'));
@@ -96,6 +100,58 @@ function isWithinAllowedRoots(targetPath, allowedRoots) {
     if (normTarget.startsWith(prefix)) return true;
   }
   return false;
+}
+
+function isSameOrWithinRoots(targetPath, allowedRoots) {
+  const isWin = process.platform === 'win32';
+  const normTarget = isWin ? targetPath.toLowerCase() : targetPath;
+  for (const root of allowedRoots) {
+    const normRoot = isWin ? root.toLowerCase() : root;
+    if (normTarget === normRoot) return true;
+    const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+    if (normTarget.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+/**
+ * Validate a directory path for GET /api/preflight against pre-authorized workspace roots.
+ * Prevents arbitrary filesystem probing and symlink escapes.
+ */
+function validateAllowedPreflightDir(rawDir, preflightRoots, defaultDir) {
+  if (rawDir === null || rawDir === undefined || rawDir === '') {
+    return defaultDir;
+  }
+  if (typeof rawDir !== 'string' || !rawDir.trim() || rawDir.includes('\0')) {
+    throw new HttpError(400, 'Invalid "dir" parameter.');
+  }
+
+  const candidateAbs = path.resolve(rawDir);
+  const candidateCanonical = canonicalizePath(candidateAbs);
+  if (!isSameOrWithinRoots(candidateCanonical, preflightRoots)) {
+    throw new HttpError(403, 'Forbidden: directory is outside authorized workspace roots.');
+  }
+
+  let realDir;
+  try {
+    realDir = fs.realpathSync(candidateAbs);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw new HttpError(404, 'Target directory not found.');
+    }
+    throw new HttpError(403, 'Forbidden: unable to resolve directory.');
+  }
+
+  if (!isSameOrWithinRoots(realDir, preflightRoots)) {
+    throw new HttpError(403, 'Forbidden: resolved directory escapes authorized workspace roots.');
+  }
+
+  const st = fs.statSync(realDir);
+  if (!st.isDirectory()) {
+    throw new HttpError(403, 'Forbidden: target path is not a directory.');
+  }
+
+  return realDir;
 }
 
 /**
@@ -274,6 +330,12 @@ export function createAppServer(options = {}) {
   const cache = new ReportCache(4);
   const sessionToken = options.sessionToken || crypto.randomBytes(24).toString('hex');
   const allowedRoots = buildAllowedRoots(options);
+  const defaultPreflightDir = canonicalizePath(options.workspaceDir || options.defaultDir || process.cwd());
+  const preflightRoots = [...new Set([
+    defaultPreflightDir,
+    ...(options.defaultDir ? [canonicalizePath(options.defaultDir)] : []),
+    ...(Array.isArray(options.extraDirs) ? options.extraDirs.filter((d) => typeof d === 'string' && d.trim()).map(canonicalizePath) : [])
+  ])];
   const serverArchiveDir = options.archiveDir
     ? path.resolve(options.archiveDir)
     : (options.homeDir ? path.join(options.homeDir, '.ctx-surgeon', 'archives') : undefined);
@@ -305,7 +367,19 @@ export function createAppServer(options = {}) {
         }
 
         if (pathname === '/api/health' && method === 'GET') {
-          return sendJson(res, 200, { ok: true, service: 'ctx-surgeon', version: '0.1.1' });
+          return sendJson(res, 200, { ok: true, service: 'ctx-surgeon', version: SERVER_VERSION });
+        }
+
+        if (pathname === '/api/preflight' && method === 'GET') {
+          const rawDir = url.searchParams.get('dir');
+          const safeDir = validateAllowedPreflightDir(rawDir, preflightRoots, defaultPreflightDir);
+          const noHomeParam = url.searchParams.get('noHome') === '1' || url.searchParams.get('includeHome') === 'false';
+          const includeHome = noHomeParam ? false : (options.preflightIncludeHome !== false);
+          const preflight = scanTurn0Preflight(safeDir, {
+            includeHome,
+            homeDir: options.homeDir
+          });
+          return sendJson(res, 200, preflight);
         }
 
         if (pathname === '/api/sessions' && method === 'GET') {
@@ -385,6 +459,23 @@ export function createAppServer(options = {}) {
             selectedIds: body.ids
           });
           return sendJson(res, 200, pack);
+        }
+
+        if (pathname === '/api/report' && method === 'POST') {
+          const body = await readJsonBody(req);
+          const isDemo = body.demo === true || body.file === 'demo' || body.file === 'demo://orders-n-plus-one-session.jsonl';
+          const safeFile = isDemo ? 'demo' : validateAllowedSessionFile(body.file, allowedRoots);
+          const report = await cache.get(safeFile, body.gt);
+          const anonymize = body.anonymize !== false;
+          const card = generateHtmlReport(report, { anonymize });
+          const baseSlug = isDemo
+            ? 'demo-orders-n-plus-one'
+            : String(report.meta.agent || 'session') + '-autopsy';
+          return sendJson(res, 200, {
+            html: card.html,
+            filename: `${baseSlug}${anonymize ? '-anonymized' : ''}.html`,
+            stats: card.stats
+          });
         }
 
         if (pathname === '/api/archive' && method === 'POST') {

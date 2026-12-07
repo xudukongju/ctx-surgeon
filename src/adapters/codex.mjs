@@ -94,15 +94,22 @@ export async function parseCodexSession(filePath) {
   const stat = await fs.promises.stat(filePath);
   const events = [];
   const compactions = [];
+  const usageTurns = [];
   const modifiedFiles = new Set();
   const callMeta = new Map(); // call_id -> { toolName, readPaths, writePaths }
 
   let sessionId = null;
   let cwd = null;
   let model = null;
+  let currentModel = null;
   let startedAt = null;
   let endedAt = null;
   let contextWindow = null;
+  let pendingCompaction = false;
+  let hasThinkingSinceUsage = false;
+  let lastRecordUsageSig = null;
+  let lastTotalUsageSig = null;
+  let sawTokenUsageRecord = false;
 
   const reportedUsage = {
     inputTokens: 0,
@@ -159,26 +166,59 @@ export async function parseCodexSession(filePath) {
     }
 
     if (type === 'turn_context' && payload) {
-      if (payload.model) model = payload.model;
+      const turnModel = payload.model || payload.collaboration_mode?.settings?.model || null;
+      if (turnModel) {
+        model = turnModel;
+        currentModel = turnModel;
+      }
       if (!cwd && payload.cwd) cwd = payload.cwd;
       return;
     }
 
     if (type === 'token_usage_record' && payload?.usage) {
       const u = payload.usage;
-      const inp = Number(u.input_tokens) || 0;
-      const out = Number(u.output_tokens) || 0;
-      const cached = Number(u.cached_input_tokens) || 0;
-      const cacheWrite = Number(u.cache_write_input_tokens) || 0;
-      const reasoning = Number(u.reasoning_output_tokens) || 0;
-      reportedUsage.inputTokens += inp;
+      const rawInput = Math.max(0, Number(u.input_tokens) || 0);
+      const out = Math.max(0, Number(u.output_tokens) || 0);
+      const cached = Math.max(0, Number(u.cached_input_tokens) || 0);
+      const cacheWrite = Math.max(0, Number(u.cache_write_input_tokens) || 0);
+      const reasoning = Math.max(0, Number(u.reasoning_output_tokens) || 0);
+      const uncachedInput = Math.max(0, rawInput - cached - cacheWrite);
+      const totalInput = uncachedInput + cached + cacheWrite;
+      const turnModel = payload.model || currentModel || model || null;
+      if (payload.model) {
+        if (!model) model = payload.model;
+        currentModel = payload.model;
+      }
+
+      reportedUsage.inputTokens += rawInput;
       reportedUsage.outputTokens += out;
       reportedUsage.cacheReadTokens += cached;
       reportedUsage.cacheWriteTokens += cacheWrite;
       reportedUsage.reasoningTokens += reasoning;
-      reportedUsage.lastContextTokens = inp;
+      reportedUsage.lastContextTokens = rawInput;
       reportedUsage.samples++;
-      lastObservedInputTokens = inp;
+      lastObservedInputTokens = rawInput;
+      sawTokenUsageRecord = true;
+      lastRecordUsageSig = `${rawInput}:${out}`;
+
+      if (totalInput > 0 || out > 0) {
+        usageTurns.push({
+          turnIndex: usageTurns.length + 1,
+          lineNumber,
+          timestamp: ts,
+          model: turnModel,
+          uncachedInput,
+          cacheRead: cached,
+          cacheCreation: cacheWrite,
+          output: out,
+          totalInput,
+          hadCompactionBefore: pendingCompaction,
+          hasThinking: hasThinkingSinceUsage || reasoning > 0,
+          source: 'codex.token_usage_record'
+        });
+        pendingCompaction = false;
+        hasThinkingSinceUsage = false;
+      }
       return;
     }
 
@@ -201,6 +241,47 @@ export async function parseCodexSession(filePath) {
           reportedUsage.cacheWriteTokens = Number(tu.cache_write_input_tokens) || 0;
           reportedUsage.reasoningTokens = Number(tu.reasoning_output_tokens) || 0;
           reportedUsage.samples = 1;
+        }
+
+        // Only ever extract per-turn metrics from `last_token_usage` (never cumulative `total_token_usage`).
+        if (lastU && typeof lastU === 'object') {
+          const rawInput = Math.max(0, Number(lastU.input_tokens) || 0);
+          const out = Math.max(0, Number(lastU.output_tokens) || 0);
+          const cached = Math.max(0, Number(lastU.cached_input_tokens) || 0);
+          const cacheWrite = Math.max(0, Number(lastU.cache_write_input_tokens) || 0);
+          const reasoning = Math.max(0, Number(lastU.reasoning_output_tokens) || 0);
+          const uncachedInput = Math.max(0, rawInput - cached - cacheWrite);
+          const totalInput = uncachedInput + cached + cacheWrite;
+
+          const lastSig = `${rawInput}:${out}`;
+          const tot = info.total_token_usage;
+          const totalSig = tot && typeof tot === 'object'
+            ? `${Number(tot.input_tokens) || 0}:${Number(tot.cached_input_tokens) || 0}:${Number(tot.output_tokens) || 0}`
+            : null;
+
+          const duplicatesRecord = sawTokenUsageRecord && lastRecordUsageSig === lastSig;
+          const unchangedTotal = totalSig !== null && totalSig === lastTotalUsageSig;
+
+          if (totalSig !== null) lastTotalUsageSig = totalSig;
+
+          if (!duplicatesRecord && !unchangedTotal && (totalInput > 0 || out > 0)) {
+            usageTurns.push({
+              turnIndex: usageTurns.length + 1,
+              lineNumber,
+              timestamp: ts,
+              model: currentModel || model || null,
+              uncachedInput,
+              cacheRead: cached,
+              cacheCreation: cacheWrite,
+              output: out,
+              totalInput,
+              hadCompactionBefore: pendingCompaction,
+              hasThinking: hasThinkingSinceUsage || reasoning > 0,
+              source: 'codex.token_count.last'
+            });
+            pendingCompaction = false;
+            hasThinkingSinceUsage = false;
+          }
         }
       }
       return;
@@ -242,6 +323,7 @@ export async function parseCodexSession(filePath) {
         tokensAfter: null,
         summaryPreview: makeSafePreview(summaryText, 200)
       });
+      pendingCompaction = true;
       return;
     }
 
@@ -352,6 +434,7 @@ export async function parseCodexSession(filePath) {
         preview: makeSafePreview(text, 220)
       });
     } else if (pType === 'reasoning') {
+      hasThinkingSinceUsage = true;
       const summaryText = Array.isArray(payload.summary)
         ? payload.summary.map((s) => (typeof s === 'string' ? s : (s?.text || ''))).join('\n')
         : extractTextFromContent(payload.summary);
@@ -407,6 +490,7 @@ export async function parseCodexSession(filePath) {
         tokensAfter: null,
         summaryPreview: makeSafePreview(text || 'response_item compaction checkpoint', 200)
       });
+      pendingCompaction = true;
     }
   });
 
@@ -424,6 +508,7 @@ export async function parseCodexSession(filePath) {
     invalidLines,
     capabilities: { ...CODEX_CAPABILITIES },
     reportedUsage,
+    usageTurns,
     events,
     compactions,
     modifiedFiles: [...modifiedFiles]

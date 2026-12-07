@@ -63,6 +63,10 @@
               <span id="kpiTotal" class="kpi-value mono">0</span>
             </div>
             <div class="kpi">
+              <span class="kpi-label">Cache Hit</span>
+              <span id="kpiCacheHit" class="kpi-value mono accent-text">N/A</span>
+            </div>
+            <div class="kpi">
               <span class="kpi-label">Tool Output</span>
               <span id="kpiToolShare" class="kpi-value mono">0%</span>
             </div>
@@ -71,12 +75,8 @@
               <span id="kpiBloatCount" class="kpi-value mono danger-text">0</span>
             </div>
             <div class="kpi">
-              <span class="kpi-label">Cliffs</span>
+              <span class="kpi-label">Cache Cliffs</span>
               <span id="kpiCliffCount" class="kpi-value mono">0</span>
-            </div>
-            <div class="kpi">
-              <span class="kpi-label">Parsed</span>
-              <span id="kpiParseMs" class="kpi-value mono muted-text">0ms</span>
             </div>
           </div>
         </div>
@@ -99,14 +99,20 @@
               <button class="tab-btn active" data-tab="bloat" role="tab">
                 Bloat Targets <span id="tabCountBloat" class="tab-count mono">0</span>
               </button>
+              <button class="tab-btn" data-tab="cache" role="tab">
+                Cache Cliffs <span id="tabCountCache" class="tab-count mono">0</span>
+              </button>
               <button class="tab-btn" data-tab="repeated" role="tab">
                 Repeated Reads <span id="tabCountRepeated" class="tab-count mono">0</span>
               </button>
               <button class="tab-btn" data-tab="all" role="tab">
                 All Turns <span id="tabCountAll" class="tab-count mono">0</span>
               </button>
+              <button class="tab-btn" data-tab="preflight" role="tab">
+                Turn-0 Tax <span id="tabCountPreflight" class="tab-count mono"></span>
+              </button>
             </div>
-            <div class="quick-actions">
+            <div id="trimQuickActions" class="quick-actions">
               <button id="selectGiantBtn" class="btn btn-xs btn-subtle" type="button">Select &gt;5K Tool Outputs</button>
               <button id="selectRepeatedBtn" class="btn btn-xs btn-subtle" type="button">Select Repeated</button>
               <button id="clearSelectionBtn" class="btn btn-xs btn-ghost" type="button">Clear</button>
@@ -158,6 +164,7 @@
           <div class="action-stack">
             <button id="forkBtn" class="btn btn-primary btn-block" type="button">Fork Clean Session</button>
             <button id="handoffBtn" class="btn btn-secondary btn-block" type="button">Export Handoff Pack</button>
+            <button id="exportReportBtn" class="btn btn-secondary btn-block" type="button">Export HTML Card</button>
             <button id="archiveBtn" class="btn btn-subtle btn-block" type="button">Archive Snapshot</button>
           </div>
 

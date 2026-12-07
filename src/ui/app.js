@@ -8,7 +8,10 @@ const state = {
   activeTab: 'bloat',
   highlightedId: null,
   handoffTarget: 'claude',
-  handoffText: ''
+  handoffText: '',
+  preflight: null,
+  preflightLoading: false,
+  preflightNoHome: false
 };
 
 const $ = (id) => document.getElementById(id);
@@ -161,17 +164,24 @@ function renderReport() {
   $('metaTitle').textContent = state.isDemo
     ? 'orders-n-plus-one-session.jsonl'
     : (matchedSession?.title || r.meta.sessionId || 'Session');
-  $('metaModel').textContent = [r.meta.model, formatBytes(r.meta.fileSize)].filter(Boolean).join(' · ');
+  $('metaModel').textContent = [r.meta.model, formatBytes(r.meta.fileSize), `${r.meta.parseMs}ms`].filter(Boolean).join(' · ');
 
+  const ca = r.cacheAutopsy;
   $('kpiTotal').textContent = `${formatTokens(r.totals.tokens)}t`;
+  $('kpiCacheHit').textContent = ca?.hasUsageData && typeof ca.totals?.overallHitRatePct === 'number'
+    ? `${ca.totals.overallHitRatePct.toFixed(1)}%`
+    : 'N/A';
   $('kpiToolShare').textContent = `${r.totals.toolOutputSharePct}%`;
   const bloatTotal = r.bloat.giantToolOutputs.length + r.bloat.repeatedFileReads.length;
   $('kpiBloatCount').textContent = String(bloatTotal);
-  $('kpiCliffCount').textContent = String(r.bloat.cliffs.length);
-  $('kpiParseMs').textContent = `${r.meta.parseMs}ms`;
+  const cacheCliffCount = ca?.hasUsageData ? (ca.summary?.cliffCount || 0) : r.bloat.cliffs.length;
+  const kpiCliffEl = $('kpiCliffCount');
+  kpiCliffEl.textContent = String(cacheCliffCount);
+  kpiCliffEl.className = `kpi-value mono${ca?.hasUsageData && cacheCliffCount > 0 ? ' danger-text' : ''}`;
 
   // Tab counts
   $('tabCountBloat').textContent = String(r.bloat.giantToolOutputs.length);
+  $('tabCountCache').textContent = String(ca?.summary?.cliffCount ?? 0);
   $('tabCountRepeated').textContent = String(r.bloat.repeatedFileReads.length);
   $('tabCountAll').textContent = String(r.events.length);
 
@@ -315,10 +325,337 @@ function renderBreakdown() {
     `;
 }
 
+function formatGapSec(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(sec)) return '-';
+  if (sec < 60) return `${Math.round(sec)}s`;
+  if (sec < 3600) return `${(sec / 60).toFixed(1)}m`;
+  return `${(sec / 3600).toFixed(1)}h`;
+}
+
+function shortCliffTag(cause) {
+  switch (cause) {
+    case 'COMPACTION_RESET': return 'Compaction';
+    case 'MODEL_SWITCH': return 'Model Switch';
+    case 'TTL_GAP_1H': return 'TTL >1h';
+    case 'TTL_GAP_5M': return 'TTL >5m';
+    case 'UNEXPLAINED_PREFIX_BREAK': return 'Prefix Break';
+    default: return 'Cliff';
+  }
+}
+
+function cliffBadgeClass(cause) {
+  if (cause === 'UNEXPLAINED_PREFIX_BREAK' || cause === 'MODEL_SWITCH') return 'badge-danger';
+  if (cause === 'TTL_GAP_5M' || cause === 'TTL_GAP_1H') return 'badge-warn';
+  return 'badge-neutral';
+}
+
+function renderCacheView(list) {
+  const ca = state.report?.cacheAutopsy;
+  if (!ca || !ca.hasUsageData) {
+    list.innerHTML = '<div class="empty-list">No per-turn prompt-cache usage records found in this session log.</div>';
+    return;
+  }
+
+  const turns = ca.turns || [];
+  const cliffs = ca.cliffs || [];
+  const usdText = typeof ca.summary?.totalEstimatedExtraUsd === 'number'
+    ? `~$${ca.summary.totalEstimatedExtraUsd < 0.01 ? ca.summary.totalEstimatedExtraUsd.toFixed(4) : ca.summary.totalEstimatedExtraUsd.toFixed(2)}`
+    : 'N/A';
+
+  // Build responsive SVG hit-rate polyline
+  const W = 720;
+  const H = 176;
+  const padL = 40;
+  const padR = 18;
+  const padT = 26;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const n = turns.length;
+  const xAt = (i) => (n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW);
+  const yAt = (pct) => padT + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+  const pts = turns.map((t, i) => ({
+    x: Number(xAt(i).toFixed(1)),
+    y: Number(yAt(t.hitRatePct).toFixed(1)),
+    t
+  }));
+  const polyPoints = pts.map((p) => `${p.x},${p.y}`).join(' ');
+  const areaPoints = `${pts[0].x},${padT + plotH} ${polyPoints} ${pts[pts.length - 1].x},${padT + plotH}`;
+
+  const gridSvg = [0, 50, 100].map((v) => {
+    const y = yAt(v).toFixed(1);
+    return `
+      <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-width="1" stroke-dasharray="${v === 0 ? '' : '3 4'}" />
+      <text x="${padL - 8}" y="${Number(y) + 3.5}" text-anchor="end" font-size="10" fill="var(--ink-muted)" font-family="var(--font-mono)">${v}%</text>`;
+  }).join('');
+
+  const tickStep = Math.max(1, Math.ceil(n / 10));
+  const xTicksSvg = pts
+    .filter((_p, i) => i === 0 || i === n - 1 || i % tickStep === 0)
+    .map((p) => `<text x="${p.x}" y="${H - 6}" text-anchor="middle" font-size="10" fill="var(--ink-muted)" font-family="var(--font-mono)">T${p.t.turnIndex}</text>`)
+    .join('');
+
+  let prevLabelX = -100;
+  const markersSvg = pts
+    .filter((p) => p.t.isCliff)
+    .map((p, idx) => {
+      let labelY = padT - 9;
+      if (Math.abs(p.x - prevLabelX) < 70) labelY = idx % 2 === 0 ? padT - 9 : padT + 13;
+      prevLabelX = p.x;
+      const anchor = p.x > W - 70 ? 'end' : (p.x < padL + 50 ? 'start' : 'middle');
+      return `
+        <line x1="${p.x}" y1="${padT}" x2="${p.x}" y2="${padT + plotH}" stroke="var(--danger)" stroke-width="1.25" stroke-dasharray="3 3" opacity="0.85" />
+        <text x="${p.x}" y="${labelY}" text-anchor="${anchor}" font-size="10" font-weight="600" fill="var(--danger)">${escapeHtml(shortCliffTag(p.t.cliffCause))}</text>`;
+    }).join('');
+
+  const dotsSvg = pts.map((p, idx) => {
+    if (p.t.isCliff) {
+      return `<circle class="cache-dot" data-turn-idx="${idx}" cx="${p.x}" cy="${p.y}" r="5" fill="var(--surface)" stroke="var(--danger)" stroke-width="2.2" />`;
+    }
+    const r = n > 40 ? 2.4 : 3.4;
+    return `<circle class="cache-dot" data-turn-idx="${idx}" cx="${p.x}" cy="${p.y}" r="${r}" fill="var(--accent)" />`;
+  }).join('');
+
+  const cliffRows = cliffs.length === 0
+    ? '<div class="empty-list">No prompt-cache cliffs detected across this session.</div>'
+    : `<div class="cache-cliff-list">${cliffs.map((c) => {
+        const usd = typeof c.estimatedExtraUsd === 'number'
+          ? `~$${c.estimatedExtraUsd < 0.01 ? c.estimatedExtraUsd.toFixed(4) : c.estimatedExtraUsd.toFixed(2)} ref`
+          : 'ref rate n/a';
+        const gapPart = c.gapSec !== null ? ` · gap ${formatGapSec(c.gapSec)}` : '';
+        return `
+          <div class="cache-cliff-row">
+            <div class="cliff-turn-tag mono">T${c.turnIndex}${c.lineNumber ? ` · L${c.lineNumber}` : ''}</div>
+            <div class="cliff-main">
+              <div class="cliff-top">
+                <span class="badge ${cliffBadgeClass(c.cause)}">${escapeHtml(c.causeLabel || c.cause)}</span>
+                <span class="mono">${c.prevHitRatePct.toFixed(1)}% &rarr; ${c.hitRatePct.toFixed(1)}%</span>
+                <span class="mono-muted">(-${c.dropPctPoints.toFixed(1)}pp${escapeHtml(gapPart)})</span>
+              </div>
+              <div class="cliff-evidence">${escapeHtml(c.evidence)}</div>
+            </div>
+            <div class="cliff-right">
+              <div class="cliff-extra mono">+${formatTokens(c.extraUncachedTokens)}t</div>
+              <div class="cliff-usd mono">${escapeHtml(usd)}</div>
+            </div>
+          </div>`;
+      }).join('')}</div>`;
+
+  list.innerHTML = `
+    <div class="cache-view">
+      <div class="cache-summary-bar">
+        <div class="cache-stat-group">
+          <div class="cache-stat">
+            <span class="cache-stat-label">Overall Hit</span>
+            <span class="cache-stat-val mono accent-text">${ca.totals.overallHitRatePct !== null ? `${ca.totals.overallHitRatePct.toFixed(1)}%` : 'N/A'}</span>
+          </div>
+          <div class="cache-stat">
+            <span class="cache-stat-label">Cache Read</span>
+            <span class="cache-stat-val mono">${formatTokens(ca.totals.cacheRead)}t</span>
+          </div>
+          <div class="cache-stat">
+            <span class="cache-stat-label">Cache Creation</span>
+            <span class="cache-stat-val mono">${formatTokens(ca.totals.cacheCreation)}t</span>
+          </div>
+          <div class="cache-stat">
+            <span class="cache-stat-label">Uncached</span>
+            <span class="cache-stat-val mono">${formatTokens(ca.totals.uncachedInput)}t</span>
+          </div>
+        </div>
+        <div class="cache-stat" style="text-align:right">
+          <span class="cache-stat-label">Cliff Reprocess</span>
+          <span class="cache-stat-val mono ${cliffs.length > 0 ? 'danger-text' : ''}">${formatTokens(ca.summary.totalExtraTokens)}t · ${escapeHtml(usdText)}</span>
+        </div>
+      </div>
+
+      <div class="cache-chart-box" id="cacheChartBox">
+        <div class="cache-chart-head">
+          <span class="cache-chart-title">Prompt-Cache Hit Rate Timeline (${turns.length} turns)</span>
+          <span class="mono-muted">Peak warm prefix: ${formatTokens(ca.totals.peakCacheRead)}t</span>
+        </div>
+        <svg class="cache-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+          <defs>
+            <linearGradient id="uiHitGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.18" />
+              <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.01" />
+            </linearGradient>
+          </defs>
+          ${gridSvg}
+          ${markersSvg}
+          ${n > 1 ? `<polygon points="${areaPoints}" fill="url(#uiHitGrad)" />` : ''}
+          ${n > 1 ? `<polyline points="${polyPoints}" fill="none" stroke="var(--accent)" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" />` : ''}
+          ${dotsSvg}
+          ${xTicksSvg}
+        </svg>
+        <div id="cacheTooltip" class="cache-tooltip hidden"></div>
+      </div>
+
+      ${cliffRows}
+      <div class="cache-footnote">${escapeHtml(ca.summary.granularityNote || '')} ${escapeHtml(ca.summary.pricingNote || '')}</div>
+    </div>
+  `;
+
+  const box = $('cacheChartBox');
+  const tip = $('cacheTooltip');
+  if (box && tip) {
+    box.querySelectorAll('.cache-dot').forEach((dot) => {
+      dot.addEventListener('mouseenter', (e) => {
+        const idx = Number(dot.getAttribute('data-turn-idx'));
+        const t = turns[idx];
+        if (!t) return;
+        tip.innerHTML = `
+          <div class="mono" style="font-weight:700;margin-bottom:3px">Turn ${t.turnIndex} · Hit ${t.hitRatePct.toFixed(1)}%${t.isCliff ? ` · ${escapeHtml(shortCliffTag(t.cliffCause))}` : ''}</div>
+          <div class="mono-muted">Read ${formatTokens(t.cacheRead)}t · Create ${formatTokens(t.cacheCreation)}t · Uncached ${formatTokens(t.uncachedInput)}t</div>
+          <div class="mono-muted">${escapeHtml(t.model || 'unknown')}${t.gapSec !== null ? ` · gap ${formatGapSec(t.gapSec)}` : ''}</div>
+        `;
+        tip.classList.remove('hidden');
+        const rect = box.getBoundingClientRect();
+        let left = e.clientX - rect.left + 12;
+        if (left + 260 > rect.width) left = Math.max(8, e.clientX - rect.left - 250);
+        tip.style.left = `${left}px`;
+        tip.style.top = `${Math.max(8, e.clientY - rect.top - 64)}px`;
+      });
+      dot.addEventListener('mouseleave', () => tip.classList.add('hidden'));
+    });
+  }
+}
+
+async function loadPreflight(force = false) {
+  if (state.preflightLoading) return;
+  if (state.preflight && !force) return;
+  state.preflightLoading = true;
+  if (state.activeTab === 'preflight') {
+    $('targetList').innerHTML = '<div class="empty-list">Scanning workspace Turn-0 static context tax…</div>';
+  }
+  try {
+    const q = state.preflightNoHome ? '?noHome=1' : '';
+    const data = await apiJson(`/api/preflight${q}`);
+    state.preflight = data;
+    $('tabCountPreflight').textContent = `${formatTokens(data.totals.estimatedTokens)}t`;
+  } catch (err) {
+    state.preflight = { error: err.message };
+  } finally {
+    state.preflightLoading = false;
+    if (state.activeTab === 'preflight') renderTargetList();
+  }
+}
+
+function renderPreflightView(list) {
+  if (state.preflightLoading || !state.preflight) {
+    list.innerHTML = '<div class="empty-list">Scanning workspace Turn-0 static context tax…</div>';
+    if (!state.preflightLoading) loadPreflight(false);
+    return;
+  }
+  if (state.preflight.error) {
+    list.innerHTML = `<div class="empty-list">Preflight error: ${escapeHtml(state.preflight.error)}</div>`;
+    return;
+  }
+
+  const pf = state.preflight;
+  const tot = pf.totals;
+  const denom = Math.max(1, tot.estimatedTokens);
+  const instW = (tot.instructionsTokens / denom) * 100;
+  const skillW = (tot.skillsPreloadTokens / denom) * 100;
+  const mcpW = (tot.mcpEstimatedTokens / denom) * 100;
+
+  const contribRows = pf.topContributors.length === 0
+    ? '<div class="empty-list">No static instruction files, skills, or MCP server configs detected in this scope.</div>'
+    : `<div class="preflight-list">${pf.topContributors.map((item) => {
+        const cls = item.category === 'mcp' ? 'badge-danger' : (item.category === 'skill' ? 'badge-warn' : 'badge-accent');
+        return `
+          <div class="preflight-row">
+            <div class="preflight-row-left">
+              <span class="badge ${cls}">${escapeHtml(item.category)}</span>
+              <span class="preflight-label mono">${escapeHtml(item.label)}</span>
+              <span class="mono-muted">[${escapeHtml(item.scope)}]</span>
+            </div>
+            <div class="mono" style="font-weight:700;white-space:nowrap">${formatTokens(item.estimatedTokens)}t <span class="mono-muted">(${item.windowPct}%)</span></div>
+          </div>`;
+      }).join('')}</div>`;
+
+  const warningsHtml = Array.isArray(pf.warnings) && pf.warnings.length > 0
+    ? `<div class="preflight-warnings">
+        <div class="preflight-warnings-title">Scan Warnings (${pf.warnings.length})</div>
+        ${pf.warnings.map((w) => `
+          <div class="preflight-warning-item">
+            <span class="badge badge-warn">${escapeHtml(w.code)}</span>
+            <span class="mono">${escapeHtml(w.path)}</span>
+            <span class="mono-muted">${escapeHtml(w.message)}</span>
+          </div>`).join('')}
+      </div>`
+    : '';
+
+  list.innerHTML = `
+    <div class="preflight-view">
+      <div class="preflight-toolbar">
+        <div class="preflight-scope mono">Workspace: ${escapeHtml(pf.targetDir)}</div>
+        <div class="preflight-controls">
+          <label class="preflight-toggle">
+            <input type="checkbox" id="preflightNoHomeCheck" ${state.preflightNoHome ? 'checked' : ''} />
+            <span>Workspace only (--no-home)</span>
+          </label>
+          <button id="refreshPreflightBtn" class="btn btn-xs btn-subtle" type="button">Refresh</button>
+        </div>
+      </div>
+
+      <div class="preflight-bar-card">
+        <div class="preflight-bar-top">
+          <div>
+            <span class="cache-stat-label">Estimated Turn-0 Static Context Tax</span>
+            <div class="preflight-total mono">${formatTokens(tot.estimatedTokens)}t <span class="mono-muted" style="font-size:13px;font-weight:500">(${tot.windowPct}% of ${Math.round(pf.contextWindow / 1000)}k window)</span></div>
+          </div>
+          <span class="badge ${tot.windowPct >= 10 ? 'badge-danger' : 'badge-accent'}">${tot.instructionFilesCount} docs · ${tot.skillsCount} skills · ${tot.mcpServersCount} MCP</span>
+        </div>
+        <div class="preflight-stack-bar">
+          ${instW > 0 ? `<div class="pf-seg-inst" style="width:${instW.toFixed(1)}%"></div>` : ''}
+          ${skillW > 0 ? `<div class="pf-seg-skills" style="width:${skillW.toFixed(1)}%"></div>` : ''}
+          ${mcpW > 0 ? `<div class="pf-seg-mcp" style="width:${mcpW.toFixed(1)}%"></div>` : ''}
+        </div>
+        <div class="preflight-legend">
+          <span><span class="legend-swatch" style="background:var(--accent)"></span>Instructions <strong class="mono">${formatTokens(tot.instructionsTokens)}t</strong></span>
+          <span><span class="legend-swatch" style="background:var(--warn)"></span>Skills Preload <strong class="mono">${formatTokens(tot.skillsPreloadTokens)}t</strong></span>
+          <span><span class="legend-swatch" style="background:var(--danger)"></span>MCP Schemas <strong class="mono">${formatTokens(tot.mcpEstimatedTokens)}t</strong></span>
+        </div>
+      </div>
+
+      ${warningsHtml}
+
+      ${contribRows}
+
+      <ul class="preflight-recs">
+        ${pf.recommendations.map((rec) => `<li>${escapeHtml(rec)}</li>`).join('')}
+      </ul>
+      <div class="cache-footnote">${escapeHtml(pf.methodology)}</div>
+    </div>
+  `;
+
+  $('preflightNoHomeCheck')?.addEventListener('change', (e) => {
+    state.preflightNoHome = Boolean(e.target.checked);
+    loadPreflight(true);
+  });
+  $('refreshPreflightBtn')?.addEventListener('click', () => loadPreflight(true));
+}
+
 function renderTargetList() {
   const r = state.report;
   const list = $('targetList');
   if (!r) return;
+
+  const quickActions = $('trimQuickActions');
+  if (quickActions) {
+    quickActions.classList.toggle('hidden', state.activeTab === 'cache' || state.activeTab === 'preflight');
+  }
+
+  if (state.activeTab === 'cache') {
+    renderCacheView(list);
+    return;
+  }
+
+  if (state.activeTab === 'preflight') {
+    renderPreflightView(list);
+    return;
+  }
 
   const canCheck = r.capabilities.forkTrim;
 
@@ -525,6 +862,32 @@ async function handleFork() {
   }
 }
 
+async function handleExportReport() {
+  if (!state.report) return;
+  const btn = $('exportReportBtn');
+  btn.disabled = true;
+  try {
+    const res = await apiJson('/api/report', {
+      method: 'POST',
+      body: JSON.stringify({ file: state.activeFile, demo: state.isDemo, anonymize: true })
+    });
+    const blob = new Blob([res.html], { type: 'text/html;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = res.filename || 'ctx-surgeon-autopsy.html';
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showReceiptDetails('Anonymized HTML Autopsy Card exported', [
+      { mono: true, text: res.filename },
+      `${formatBytes(res.stats.bytes)} · ${res.stats.cliffCount} cache cliff(s) · 100% offline & script-free`
+    ]);
+  } catch (err) {
+    showReceipt(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function handleArchive() {
   if (!state.report) return;
   try {
@@ -627,6 +990,7 @@ function bindEvents() {
 
   $('forkBtn').addEventListener('click', handleFork);
   $('archiveBtn').addEventListener('click', handleArchive);
+  $('exportReportBtn').addEventListener('click', handleExportReport);
   $('handoffBtn').addEventListener('click', () => openHandoffDrawer(state.handoffTarget));
 
   $('closeDrawerBtn').addEventListener('click', closeHandoffDrawer);
@@ -658,6 +1022,13 @@ function bindEvents() {
 initTheme();
 bindEvents();
 const params = new URLSearchParams(window.location.search);
+const initialTab = params.get('tab');
+if (initialTab && ['bloat', 'cache', 'repeated', 'all', 'preflight'].includes(initialTab)) {
+  state.activeTab = initialTab;
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === initialTab);
+  });
+}
 if (params.get('demo') === '1') {
   analyzeFile('demo', true).then(() => loadSessions());
 } else {

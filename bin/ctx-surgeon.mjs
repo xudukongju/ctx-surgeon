@@ -5,10 +5,15 @@ import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
 import { discoverSessions } from '../src/discovery.mjs';
 import { analyzeSession } from '../src/engine/analyzer.mjs';
+import { formatGapDuration } from '../src/engine/cache.mjs';
+import { scanTurn0Preflight } from '../src/engine/preflight.mjs';
+import { generateHtmlReport } from '../src/engine/report.mjs';
 import { forkCleanSession, trimInPlaceWithBackup, archiveSnapshot } from '../src/engine/surgeon.mjs';
 import { generateHandoffPack } from '../src/engine/handoff.mjs';
 import { startServer } from '../src/server.mjs';
 import { formatTokens, formatBytes } from '../src/utils/tokens.mjs';
+
+const CLI_VERSION = '0.2.0';
 
 const USE_COLOR = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
 const c = {
@@ -21,12 +26,15 @@ const c = {
 };
 
 function printHelp() {
-  console.log(`${c.bold('ctx-surgeon')} v0.1.1 — Local Context X-Ray, Surgical Trimmer & Cross-Agent Handoff
+  console.log(`${c.bold('ctx-surgeon')} v${CLI_VERSION} — Local Context X-Ray, Prompt-Cache Autopsy, Turn-0 Preflight & Surgical Trimmer
 
 ${c.bold('Usage:')}
   ctx-surgeon [ui] [--port 4318] [--dir <path>] [--no-open]
   ctx-surgeon scan [--agent claude|codex|kiki] [--dir <path>] [--limit 20] [--sort mtime|size] [--json]
   ctx-surgeon inspect <file> [--gt 5000] [--json]
+  ctx-surgeon cache <file> [--json]
+  ctx-surgeon preflight [dir] [--json] [--no-home]
+  ctx-surgeon report <file> [--out <path>] [--no-anonymize]
   ctx-surgeon trim <file> [--gt 5000] [--dedupe-reads] [--ids <a,b>] [--fork | --in-place] [--out <path>] [--dry-run]
   ctx-surgeon handoff <file> [--to claude|codex|markdown] [--ids <a,b>] [--out <path>]
   ctx-surgeon archive <file> [--dir <backupDir>]
@@ -34,7 +42,8 @@ ${c.bold('Usage:')}
 ${c.bold('Guarantees:')}
   - 100% local (127.0.0.1 only, zero telemetry, zero API keys, zero runtime dependencies)
   - Safe fork by default; --in-place always creates a verified .bak backup first
-  - Kiki wire.jsonl is treated as read-only (X-Ray, Handoff Pack, and Archive supported)
+  - Shareable HTML reports are anonymized, offline, and script-free by default
+  - Kiki wire.jsonl is treated as read-only (X-Ray, Cache Autopsy, Handoff Pack, Report, and Archive supported)
 `);
 }
 
@@ -155,6 +164,7 @@ async function runInspect(argv) {
       meta: report.meta,
       capabilities: report.capabilities,
       reportedUsage: report.reportedUsage,
+      cacheAutopsy: report.cacheAutopsy,
       thresholds: report.thresholds,
       totals: report.totals,
       breakdown: report.breakdown,
@@ -211,10 +221,186 @@ async function runInspect(argv) {
     console.log(`  ${c.teal(`L${cliff.lineNumber}`.padEnd(8))} ${cliff.kind.padEnd(20)}${beforeStr}${afterStr}  ${c.dim(cliff.summaryPreview.slice(0, 64))}`);
   }
 
+  const ca = report.cacheAutopsy;
+  if (ca && ca.hasUsageData) {
+    const hitStr = ca.totals.overallHitRatePct !== null ? `${ca.totals.overallHitRatePct.toFixed(1)}%` : 'N/A';
+    const usdStr = ca.summary.totalEstimatedExtraUsd !== null
+      ? ` (~$${ca.summary.totalEstimatedExtraUsd.toFixed(4)} est. ref)`
+      : '';
+    console.log(
+      `\n${c.bold('4. Prompt-Cache Autopsy')}: Hit ${c.teal(hitStr)} across ${ca.turnCount} turns · ` +
+      `Cliffs: ${ca.summary.cliffCount > 0 ? c.red(String(ca.summary.cliffCount)) : c.green('0')}` +
+      `${ca.summary.totalExtraTokens > 0 ? ` (${formatTokens(ca.summary.totalExtraTokens)}t extra${usdStr})` : ''}`
+    );
+    for (const cl of ca.cliffs.slice(0, 6)) {
+      const gap = cl.gapSec !== null ? ` gap=${formatGapDuration(cl.gapSec)}` : '';
+      const usd = cl.estimatedExtraUsd !== null ? ` ~$${cl.estimatedExtraUsd.toFixed(4)}` : '';
+      console.log(
+        `  ${c.red(`T${cl.turnIndex}`.padEnd(6))} ${cl.cause.padEnd(24)} ` +
+        `${cl.prevHitRatePct.toFixed(1)}% -> ${cl.hitRatePct.toFixed(1)}%  ` +
+        `+${formatTokens(cl.extraUncachedTokens)}t${usd}${c.dim(gap)}`
+      );
+    }
+  } else {
+    console.log(`\n${c.bold('4. Prompt-Cache Autopsy')}: ${c.dim('No per-turn prompt-cache usage records in this log.')}`);
+  }
+
   if (!report.capabilities.forkTrim) {
     console.log(`\n${c.yellow('Note:')} ${report.capabilities.trimDisabledReason}`);
   }
   console.log('');
+}
+
+async function runCache(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false }
+    }
+  });
+  if (values.help || positionals.length === 0) return printHelp();
+
+  const filePath = path.resolve(positionals[0]);
+  const report = await analyzeSession(filePath);
+  const ca = report.cacheAutopsy;
+
+  if (values.json) {
+    console.log(JSON.stringify({ meta: report.meta, cacheAutopsy: ca }, null, 2));
+    return;
+  }
+
+  console.log(`\n${c.bold('Prompt-Cache Cliff Autopsy')}  ${c.teal(report.meta.agent.toUpperCase())}  ${c.dim(report.meta.filePath)}`);
+  if (!ca.hasUsageData) {
+    console.log(c.dim('\nNo per-turn prompt-cache usage telemetry found in this session log.\n'));
+    return;
+  }
+
+  const hitStr = ca.totals.overallHitRatePct !== null ? `${ca.totals.overallHitRatePct.toFixed(1)}%` : 'N/A';
+  const usdStr = ca.summary.totalEstimatedExtraUsd !== null
+    ? `  ·  Est. Extra Cost: ${c.yellow(`~$${ca.summary.totalEstimatedExtraUsd.toFixed(4)}`)} ${c.dim('(ref list rates)')}`
+    : '';
+
+  console.log(
+    `Model: ${c.bold(report.meta.model || 'unknown')}  ·  Turns: ${ca.turnCount}  ·  ` +
+    `Overall Hit: ${c.teal(hitStr)}  ·  ` +
+    `Cliffs: ${ca.summary.cliffCount > 0 ? c.red(String(ca.summary.cliffCount)) : c.green('0')}${usdStr}`
+  );
+  console.log(
+    c.dim(
+      `Cache Read: ${formatTokens(ca.totals.cacheRead)}t  ·  Cache Creation: ${formatTokens(ca.totals.cacheCreation)}t  ·  ` +
+      `Uncached Input: ${formatTokens(ca.totals.uncachedInput)}t  ·  Peak Cached Prefix: ${formatTokens(ca.totals.peakCacheRead)}t`
+    )
+  );
+
+  if (ca.cliffs.length === 0) {
+    console.log(`\n${c.green('No prompt-cache cliffs detected.')}\n`);
+    return;
+  }
+
+  console.log(`\n${c.bold('Detected Cliffs')} ${c.dim('(T# = usage record / model call; gap = wall-clock delta between consecutive usage records)')}`);
+  for (const cl of ca.cliffs) {
+    const usd = cl.estimatedExtraUsd !== null ? `$${cl.estimatedExtraUsd.toFixed(4)}` : 'n/a';
+    const gap = cl.gapSec !== null ? formatGapDuration(cl.gapSec) : '-';
+    console.log(
+      `  ${c.red(`T${cl.turnIndex}`.padEnd(5))} ${c.bold(cl.cause.padEnd(25))} ` +
+      `${`${cl.prevHitRatePct.toFixed(1)}% -> ${cl.hitRatePct.toFixed(1)}%`.padEnd(16)} ` +
+      `extra=${formatTokens(cl.extraUncachedTokens).padStart(7)}t  ref=${usd.padStart(8)}  gap=${gap}`
+    );
+    console.log(`        ${c.dim(cl.evidence)}`);
+  }
+  console.log(`\n${c.dim(ca.summary.pricingNote)}\n`);
+}
+
+async function runPreflight(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      json: { type: 'boolean', default: false },
+      'no-home': { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false }
+    }
+  });
+  if (values.help) return printHelp();
+
+  const targetDir = path.resolve(positionals[0] || process.cwd());
+  const res = scanTurn0Preflight(targetDir, { includeHome: !values['no-home'] });
+
+  if (values.json) {
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  console.log(`\n${c.bold('Turn-0 Static Context Tax Preflight')}  ${c.dim(res.targetDir)}`);
+  console.log(
+    `Scope: ${res.includeHome ? 'Workspace + User Home' : 'Workspace Only (--no-home)'}  ·  ` +
+    `Est. Turn-0 Tax: ${c.bold(formatTokens(res.totals.estimatedTokens) + 't')} ` +
+    `${c.teal(`(${res.totals.windowPct}% of ${Math.round(res.contextWindow / 1000)}k window)`)}`
+  );
+
+  console.log(`\n${c.bold('Category Breakdown')}`);
+  const denom = Math.max(1, res.totals.estimatedTokens);
+  for (const [label, tok, count, extra] of [
+    ['Instructions', res.totals.instructionsTokens, `${res.totals.instructionFilesCount} file(s)`, ''],
+    ['Skills', res.totals.skillsPreloadTokens, `${res.totals.skillsCount} skill(s)`, res.totals.skillsFullBodyTokens > 0 ? ` (${formatTokens(res.totals.skillsFullBodyTokens)}t full on-demand)` : ''],
+    ['MCP Servers', res.totals.mcpEstimatedTokens, `${res.totals.mcpServersCount} server(s)`, ' (heuristic ~600t/server)']
+  ]) {
+    const ratio = tok / denom;
+    console.log(`  ${label.padEnd(14)} ${renderBar(ratio)}  ${formatTokens(tok).padStart(7)}t  ${c.dim(`${count}${extra}`)}`);
+  }
+
+  if (res.topContributors.length > 0) {
+    console.log(`\n${c.bold('Top Contributors')}`);
+    for (const item of res.topContributors) {
+      const cat = item.category.toUpperCase().padEnd(12);
+      console.log(`  ${c.teal(cat)} ${formatTokens(item.estimatedTokens).padStart(7)}t  ${c.bold(item.label)}  ${c.dim(`[${item.scope}]`)}`);
+    }
+  }
+
+  if (Array.isArray(res.warnings) && res.warnings.length > 0) {
+    console.log(`\n${c.yellow('Warnings')}`);
+    for (const w of res.warnings) {
+      console.log(`  ${c.yellow(`[${w.code}]`)} ${c.bold(w.path)}  ${c.dim(w.message)}`);
+    }
+  }
+
+  console.log(`\n${c.bold('Recommendations')}`);
+  for (const rec of res.recommendations) {
+    console.log(`  - ${rec}`);
+  }
+  console.log(`\n${c.dim(res.methodology)}\n`);
+}
+
+async function runReport(argv) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      out: { type: 'string', short: 'o' },
+      'no-anonymize': { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false }
+    }
+  });
+  if (values.help || positionals.length === 0) return printHelp();
+
+  const filePath = path.resolve(positionals[0]);
+  const report = await analyzeSession(filePath);
+  const card = generateHtmlReport(report, { anonymize: !values['no-anonymize'] });
+
+  if (values.out && values.out !== '-') {
+    const outPath = path.resolve(values.out);
+    await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+    await fs.promises.writeFile(outPath, card.html, 'utf8');
+    console.log(
+      `${c.green('Autopsy HTML card written:')} ${outPath} ` +
+      `(${formatBytes(card.stats.bytes)}, ${card.stats.anonymized ? 'anonymized' : 'unanonymized'}, ` +
+      `${card.stats.cliffCount} cache cliff(s))`
+    );
+  } else {
+    process.stdout.write(card.html);
+  }
 }
 
 async function runTrim(argv) {
@@ -327,7 +513,7 @@ async function runArchive(argv) {
 async function main() {
   const rawArgs = process.argv.slice(2);
   if (rawArgs.includes('--version') || rawArgs.includes('-v')) {
-    console.log('0.1.1');
+    console.log(CLI_VERSION);
     return;
   }
 
@@ -347,6 +533,12 @@ async function main() {
       return runScan(rest);
     case 'inspect':
       return runInspect(rest);
+    case 'cache':
+      return runCache(rest);
+    case 'preflight':
+      return runPreflight(rest);
+    case 'report':
+      return runReport(rest);
     case 'trim':
       return runTrim(rest);
     case 'handoff':

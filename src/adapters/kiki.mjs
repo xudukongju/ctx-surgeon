@@ -92,6 +92,7 @@ export async function parseKikiSession(filePath) {
   const stat = await fs.promises.stat(filePath);
   const events = [];
   const compactions = [];
+  const usageTurns = [];
   const modifiedFiles = new Set();
   const toolCallMeta = new Map(); // toolCallId -> { toolName, readPaths, writePaths }
 
@@ -100,8 +101,11 @@ export async function parseKikiSession(filePath) {
 
   let cwd = null;
   let model = null;
+  let currentModel = null;
   let startedAt = null;
   let endedAt = null;
+  let pendingCompaction = false;
+  let hasThinkingSinceUsage = false;
 
   const reportedUsage = {
     inputTokens: 0,
@@ -115,29 +119,39 @@ export async function parseKikiSession(filePath) {
 
   const { totalLines, invalidLines } = await streamLines(filePath, (line, lineNumber, byteLength) => {
     const obj = JSON.parse(line);
-    const ts = typeof obj.time === 'number'
-      ? new Date(obj.time).toISOString()
-      : (typeof obj.created_at === 'string' ? obj.created_at : null);
+    const rawNumTs = typeof obj.time === 'number'
+      ? obj.time
+      : (typeof obj.timestamp === 'number' ? (obj.timestamp < 1e12 ? obj.timestamp * 1000 : obj.timestamp) : null);
+    const ts = rawNumTs !== null
+      ? new Date(rawNumTs).toISOString()
+      : (typeof obj.created_at === 'string'
+        ? obj.created_at
+        : (typeof obj.timestamp === 'string' ? obj.timestamp : null));
 
     if (ts) {
       if (!startedAt) startedAt = ts;
       endedAt = ts;
     }
 
-    const type = obj.type;
+    const type = obj.type || obj.message?.type;
+    const envelope = obj.type ? obj : (obj.message?.payload || obj.message || {});
 
     if (type === 'metadata') {
       return;
     }
 
     if (type === 'runtime.set_binding') {
-      if (obj.workspaceId) cwd = obj.workspaceId;
+      if (envelope.workspaceId) cwd = envelope.workspaceId;
       return;
     }
 
     if (type === 'profile.bind') {
-      if (obj.modelAlias) model = obj.modelAlias;
-      if (typeof obj.systemPrompt === 'string' && obj.systemPrompt.length > 0) {
+      const boundModel = envelope.modelAlias || envelope.model || null;
+      if (boundModel) {
+        if (!model) model = boundModel;
+        currentModel = boundModel;
+      }
+      if (typeof envelope.systemPrompt === 'string' && envelope.systemPrompt.length > 0) {
         events.push({
           id: `L${lineNumber}`,
           index: events.length,
@@ -148,31 +162,87 @@ export async function parseKikiSession(filePath) {
           toolName: 'profile.bind',
           callId: null,
           timestamp: ts,
-          tokens: estimateTokens(obj.systemPrompt),
-          bytes: Buffer.byteLength(obj.systemPrompt, 'utf8'),
+          tokens: estimateTokens(envelope.systemPrompt),
+          bytes: Buffer.byteLength(envelope.systemPrompt, 'utf8'),
           trimmable: false,
           trimmed: false,
           filePathsRead: [],
           filePathsWritten: [],
-          preview: makeSafePreview(`profile.bind (${obj.profileName || 'main'} / ${obj.modelAlias || 'default'})`, 200)
+          preview: makeSafePreview(`profile.bind (${envelope.profileName || 'main'} / ${boundModel || 'default'})`, 200)
         });
       }
       return;
     }
 
-    if (type === 'usage.record' && obj.usage) {
-      if (obj.model || obj.modelAlias) model = obj.model || obj.modelAlias;
-      const u = obj.usage;
-      const inputOther = Number(u.inputOther) || 0;
-      const cacheRead = Number(u.inputCacheRead) || 0;
-      const cacheWrite = Number(u.inputCacheCreation) || 0;
-      const out = Number(u.output) || 0;
+    if (type === 'agent.model_switch') {
+      const nextModel = envelope.toModel || envelope.to_model || envelope.modelAlias || envelope.config?.modelAlias || envelope.model || null;
+      if (nextModel) {
+        if (!model) model = nextModel;
+        currentModel = nextModel;
+      }
+      return;
+    }
+
+    if (type === 'llm.request') {
+      const reqModel = envelope.model || envelope.modelAlias || null;
+      if (reqModel) {
+        if (!model) model = reqModel;
+        currentModel = reqModel;
+      }
+      return;
+    }
+
+    if (type === 'full_compaction.begin' || type === 'CompactionBegin') {
+      pendingCompaction = true;
+      return;
+    }
+
+    const statusUsageObj = type === 'StatusUpdate'
+      ? (envelope.payload?.token_usage || envelope.token_usage || envelope.usage)
+      : null;
+    const recordUsageObj = type === 'usage.record'
+      ? (envelope.usage || envelope.payload?.usage || null)
+      : null;
+
+    if ((recordUsageObj && typeof recordUsageObj === 'object') || (statusUsageObj && typeof statusUsageObj === 'object')) {
+      const u = recordUsageObj || statusUsageObj;
+      const explicitModel = envelope.model || envelope.modelAlias || envelope.payload?.model || null;
+      const turnModel = explicitModel || currentModel || model || null;
+      if (explicitModel) {
+        model = explicitModel;
+        currentModel = explicitModel;
+      }
+      const inputOther = Math.max(0, Number(u.inputOther ?? u.input_other) || 0);
+      const cacheRead = Math.max(0, Number(u.inputCacheRead ?? u.input_cache_read) || 0);
+      const cacheWrite = Math.max(0, Number(u.inputCacheCreation ?? u.input_cache_creation) || 0);
+      const out = Math.max(0, Number(u.output) || 0);
+      const totalInput = inputOther + cacheRead + cacheWrite;
+
       reportedUsage.inputTokens += inputOther;
       reportedUsage.outputTokens += out;
       reportedUsage.cacheReadTokens += cacheRead;
       reportedUsage.cacheWriteTokens += cacheWrite;
-      reportedUsage.lastContextTokens = inputOther + cacheRead + cacheWrite;
+      reportedUsage.lastContextTokens = totalInput;
       reportedUsage.samples++;
+
+      if (totalInput > 0 || out > 0) {
+        usageTurns.push({
+          turnIndex: usageTurns.length + 1,
+          lineNumber,
+          timestamp: ts,
+          model: turnModel,
+          uncachedInput: inputOther,
+          cacheRead,
+          cacheCreation: cacheWrite,
+          output: out,
+          totalInput,
+          hadCompactionBefore: pendingCompaction,
+          hasThinking: hasThinkingSinceUsage,
+          source: type === 'usage.record' ? 'kiki.usage.record' : 'kiki.status_update'
+        });
+        pendingCompaction = false;
+        hasThinkingSinceUsage = false;
+      }
       return;
     }
 
@@ -217,6 +287,7 @@ export async function parseKikiSession(filePath) {
         tokensAfter,
         summaryPreview: makeSafePreview(summary || `Compacted ${obj.compactedCount || 0} messages`, 200)
       });
+      pendingCompaction = true;
       return;
     }
 
@@ -255,6 +326,7 @@ export async function parseKikiSession(filePath) {
       if (evType === 'content.part' && ev.part) {
         const part = ev.part;
         const isThink = part.type === 'think' || typeof part.think === 'string';
+        if (isThink) hasThinkingSinceUsage = true;
         const text = isThink ? (part.think || '') : extractTextFromContent(part);
         if (!text) return;
         events.push({
@@ -343,6 +415,7 @@ export async function parseKikiSession(filePath) {
     invalidLines,
     capabilities: { ...KIKI_CAPABILITIES },
     reportedUsage,
+    usageTurns,
     events,
     compactions,
     modifiedFiles: [...modifiedFiles]

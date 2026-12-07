@@ -134,6 +134,40 @@ test('Local HTTP server serves UI with injected CSRF token and executes allowlis
     });
     assert.equal(demoRes.status, 200);
     assert.equal(demoRes.json.meta.sessionId, 'demo-orders-n-plus-one');
+    assert.equal(demoRes.json.cacheAutopsy.turnCount, 12);
+
+    // 9. /api/preflight (authorized workspace root + noHome=1)
+    await fs.promises.writeFile(path.join(sessionDir, 'CLAUDE.md'), '# Project Rule\nTest rule.\n', 'utf8');
+    const preflightRes = await rawRequest({
+      port: srv.port,
+      reqPath: `/api/preflight?dir=${encodeURIComponent(sessionDir)}&noHome=1`,
+      headers: authHeaders
+    });
+    assert.equal(preflightRes.status, 200);
+    assert.equal(preflightRes.json.includeHome, false);
+    assert.equal(preflightRes.json.totals.instructionFilesCount, 1);
+
+    // 10. /api/report (demo + allowlisted session)
+    const reportDemoRes = await rawRequest({
+      port: srv.port,
+      method: 'POST',
+      reqPath: '/api/report',
+      headers: authHeaders,
+      body: JSON.stringify({ demo: true, anonymize: true })
+    });
+    assert.equal(reportDemoRes.status, 200);
+    assert.equal(/<script\b/i.test(reportDemoRes.json.html), false);
+    assert.match(reportDemoRes.json.html, /ctx-surgeon · Session Autopsy Card/);
+
+    const reportFileRes = await rawRequest({
+      port: srv.port,
+      method: 'POST',
+      reqPath: '/api/report',
+      headers: authHeaders,
+      body: JSON.stringify({ file: claudeCopy, anonymize: true })
+    });
+    assert.equal(reportFileRes.status, 200);
+    assert.equal(reportFileRes.json.stats.anonymized, true);
   } finally {
     await srv.close();
     await fs.promises.rm(tmp, { recursive: true, force: true });
@@ -154,7 +188,13 @@ test('HTTP security negative tests block Host spoofing, cross-site Origin/Sec-Fe
   await fs.promises.copyFile(path.join(FIXTURES, 'claude-sample.jsonl'), allowedFile);
   await fs.promises.copyFile(path.join(FIXTURES, 'claude-sample.jsonl'), outsideFile);
   await fs.promises.writeFile(nonJsonlFile, 'private text', 'utf8');
-  await fs.promises.symlink(outsideFile, symlinkEscape);
+  let hasFileSymlink = false;
+  try {
+    await fs.promises.symlink(outsideFile, symlinkEscape);
+    hasFileSymlink = true;
+  } catch (err) {
+    if (err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err;
+  }
 
   const originalAllowedBytes = await fs.promises.readFile(allowedFile);
   const srv = await startServer({ port: 0, defaultDir: allowedDir, homeDir: tmp });
@@ -221,7 +261,10 @@ test('HTTP security negative tests block Host spoofing, cross-site Origin/Sec-Fe
     assert.equal(clientDirRes.status, 403);
 
     // 7. Out-of-allowlist file, non-.jsonl file, and symlink escape -> 403
-    for (const badPath of [outsideFile, nonJsonlFile, symlinkEscape]) {
+    const badFilePaths = hasFileSymlink
+      ? [outsideFile, nonJsonlFile, symlinkEscape]
+      : [outsideFile, nonJsonlFile];
+    for (const badPath of badFilePaths) {
       const r = await rawRequest({
         port: srv.port,
         reqPath: `/api/analyze?file=${encodeURIComponent(badPath)}`,
@@ -263,6 +306,52 @@ test('HTTP security negative tests block Host spoofing, cross-site Origin/Sec-Fe
     });
     assert.equal(archiveOverrideRes.status, 403);
     assert.equal(fs.existsSync(evilArchive), false);
+
+    // 10. /api/preflight security: out-of-bounds dir, symlink dir escape, missing token -> 403
+    const symlinkDirEscape = path.join(allowedDir, 'escape-dir');
+    let hasDirSymlink = false;
+    try {
+      await fs.promises.symlink(outsideDir, symlinkDirEscape, process.platform === 'win32' ? 'junction' : 'dir');
+      hasDirSymlink = true;
+    } catch (err) {
+      if (err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err;
+    }
+    const badDirs = hasDirSymlink
+      ? [outsideDir, '/etc', symlinkDirEscape]
+      : [outsideDir, '/etc'];
+    for (const badDir of badDirs) {
+      const pfBad = await rawRequest({
+        port: srv.port,
+        reqPath: `/api/preflight?dir=${encodeURIComponent(badDir)}&noHome=1`,
+        headers: { Host: goodHost, 'X-Ctx-Surgeon-Token': token }
+      });
+      assert.equal(pfBad.status, 403, `expected 403 for preflight dir ${badDir}`);
+    }
+    const pfNoToken = await rawRequest({
+      port: srv.port,
+      reqPath: '/api/preflight?noHome=1',
+      headers: { Host: goodHost }
+    });
+    assert.equal(pfNoToken.status, 403);
+
+    // 11. /api/report security: out-of-allowlist file and text/plain Content-Type -> 403
+    const reportOutside = await rawRequest({
+      port: srv.port,
+      method: 'POST',
+      reqPath: '/api/report',
+      headers: { Host: goodHost, 'X-Ctx-Surgeon-Token': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file: outsideFile })
+    });
+    assert.equal(reportOutside.status, 403);
+
+    const reportTextPlain = await rawRequest({
+      port: srv.port,
+      method: 'POST',
+      reqPath: '/api/report',
+      headers: { Host: goodHost, 'X-Ctx-Surgeon-Token': token, 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ demo: true })
+    });
+    assert.equal(reportTextPlain.status, 403);
   } finally {
     await srv.close();
     await fs.promises.rm(tmp, { recursive: true, force: true });
@@ -288,4 +377,33 @@ test('CLI commands execute end-to-end (scan, inspect, trim --dry-run, handoff)',
     BIN, 'handoff', path.join(FIXTURES, 'kiki-wire-sample.jsonl'), '--to', 'markdown'
   ]);
   assert.match(handoffOut, /# Session Handoff Pack/);
+
+  // v0.2 CLI commands: cache, preflight --no-home, report --out
+  const { stdout: cacheOut } = await execFileAsync(process.execPath, [
+    BIN, 'cache', path.join(FIXTURES, 'codex-sample.jsonl'), '--json'
+  ]);
+  const cacheParsed = JSON.parse(cacheOut);
+  assert.equal(cacheParsed.meta.agent, 'codex');
+  assert.ok('cacheAutopsy' in cacheParsed);
+
+  const tmpCli = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ctx-cli-v02-'));
+  try {
+    await fs.promises.writeFile(path.join(tmpCli, 'AGENTS.md'), '# Test Agents\nRule 1.\n', 'utf8');
+    const { stdout: preflightOut } = await execFileAsync(process.execPath, [
+      BIN, 'preflight', tmpCli, '--no-home', '--json'
+    ]);
+    const pfParsed = JSON.parse(preflightOut);
+    assert.equal(pfParsed.includeHome, false);
+    assert.equal(pfParsed.totals.instructionFilesCount, 1);
+
+    const outHtml = path.join(tmpCli, 'autopsy.html');
+    await execFileAsync(process.execPath, [
+      BIN, 'report', path.join(FIXTURES, 'claude-sample.jsonl'), '--out', outHtml
+    ]);
+    const htmlContent = await fs.promises.readFile(outHtml, 'utf8');
+    assert.match(htmlContent, /<!doctype html>/i);
+    assert.equal(/<script\b/i.test(htmlContent), false);
+  } finally {
+    await fs.promises.rm(tmpCli, { recursive: true, force: true });
+  }
 });

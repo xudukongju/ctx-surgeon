@@ -1,7 +1,7 @@
 {
   "name": "ctx-surgeon",
-  "version": "0.1.1",
-  "description": "Local context X-Ray, surgical JSONL session trimmer, and cross-agent handoff workbench for Claude Code, Codex CLI, and Kiki.",
+  "version": "0.2.0",
+  "description": "Local context X-Ray, prompt-cache cliff autopsy, Turn-0 context tax preflight, surgical JSONL session trimmer, anonymized HTML autopsy cards, and cross-agent handoff for Claude Code, Codex CLI, and Kiki.",
   "type": "module",
   "license": "MIT",
   "author": "xudukongju",
@@ -20,6 +20,9 @@
     "kiki",
     "context-window",
     "context-rot",
+    "prompt-cache",
+    "cache-hit-rate",
+    "mcp",
     "jsonl",
     "tokens",
     "handoff",
@@ -40,6 +43,7 @@
     "bin/",
     "src/",
     "LICENSE",
+    "SECURITY.md",
     "README.md",
     "README.zh-CN.md"
   ],
