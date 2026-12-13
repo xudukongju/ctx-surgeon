@@ -95,6 +95,7 @@ export async function parseCodexSession(filePath) {
   const events = [];
   const compactions = [];
   const usageTurns = [];
+  const usageTurnByRecordId = new Map();
   const modifiedFiles = new Set();
   const callMeta = new Map(); // call_id -> { toolName, readPaths, writePaths }
 
@@ -110,16 +111,7 @@ export async function parseCodexSession(filePath) {
   let lastRecordUsageSig = null;
   let lastTotalUsageSig = null;
   let sawTokenUsageRecord = false;
-
-  const reportedUsage = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    reasoningTokens: 0,
-    lastContextTokens: 0,
-    samples: 0
-  };
+  let fallbackTotalUsage = null;
 
   let lastObservedInputTokens = 0;
 
@@ -190,34 +182,45 @@ export async function parseCodexSession(filePath) {
         currentModel = payload.model;
       }
 
-      reportedUsage.inputTokens += rawInput;
-      reportedUsage.outputTokens += out;
-      reportedUsage.cacheReadTokens += cached;
-      reportedUsage.cacheWriteTokens += cacheWrite;
-      reportedUsage.reasoningTokens += reasoning;
-      reportedUsage.lastContextTokens = rawInput;
-      reportedUsage.samples++;
       lastObservedInputTokens = rawInput;
       sawTokenUsageRecord = true;
       lastRecordUsageSig = `${rawInput}:${out}`;
 
       if (totalInput > 0 || out > 0) {
-        usageTurns.push({
-          turnIndex: usageTurns.length + 1,
-          lineNumber,
-          timestamp: ts,
-          model: turnModel,
-          uncachedInput,
-          cacheRead: cached,
-          cacheCreation: cacheWrite,
-          output: out,
-          totalInput,
-          hadCompactionBefore: pendingCompaction,
-          hasThinking: hasThinkingSinceUsage || reasoning > 0,
-          source: 'codex.token_usage_record'
-        });
-        pendingCompaction = false;
-        hasThinkingSinceUsage = false;
+        const recordId = [payload.id, payload.response_id, payload.request_id, payload.message_id]
+          .find((v) => typeof v === 'string' && v.length > 0) || null;
+        if (recordId && usageTurnByRecordId.has(recordId)) {
+          const prevTurn = usageTurns[usageTurnByRecordId.get(recordId)];
+          prevTurn.uncachedInput = Math.max(prevTurn.uncachedInput, uncachedInput);
+          prevTurn.cacheRead = Math.max(prevTurn.cacheRead, cached);
+          prevTurn.cacheCreation = Math.max(prevTurn.cacheCreation, cacheWrite);
+          prevTurn.output = Math.max(prevTurn.output, out);
+          prevTurn.reasoning = Math.max(prevTurn.reasoning || 0, reasoning);
+          prevTurn.totalInput = prevTurn.uncachedInput + prevTurn.cacheRead + prevTurn.cacheCreation;
+          prevTurn.hasThinking = prevTurn.hasThinking || hasThinkingSinceUsage || reasoning > 0;
+          if (ts) prevTurn.timestamp = ts;
+          if (turnModel) prevTurn.model = turnModel;
+        } else {
+          const turn = {
+            turnIndex: usageTurns.length + 1,
+            lineNumber,
+            timestamp: ts,
+            model: turnModel,
+            uncachedInput,
+            cacheRead: cached,
+            cacheCreation: cacheWrite,
+            output: out,
+            reasoning,
+            totalInput,
+            hadCompactionBefore: pendingCompaction,
+            hasThinking: hasThinkingSinceUsage || reasoning > 0,
+            source: 'codex.token_usage_record'
+          };
+          if (recordId) usageTurnByRecordId.set(recordId, usageTurns.length);
+          usageTurns.push(turn);
+          pendingCompaction = false;
+          hasThinkingSinceUsage = false;
+        }
       }
       return;
     }
@@ -230,17 +233,17 @@ export async function parseCodexSession(filePath) {
         }
         const lastU = info.last_token_usage;
         if (lastU && typeof lastU.input_tokens === 'number') {
-          reportedUsage.lastContextTokens = lastU.input_tokens;
           lastObservedInputTokens = lastU.input_tokens;
         }
-        if (reportedUsage.samples === 0 && info.total_token_usage) {
+        if (info.total_token_usage && typeof info.total_token_usage === 'object') {
           const tu = info.total_token_usage;
-          reportedUsage.inputTokens = Number(tu.input_tokens) || 0;
-          reportedUsage.outputTokens = Number(tu.output_tokens) || 0;
-          reportedUsage.cacheReadTokens = Number(tu.cached_input_tokens) || 0;
-          reportedUsage.cacheWriteTokens = Number(tu.cache_write_input_tokens) || 0;
-          reportedUsage.reasoningTokens = Number(tu.reasoning_output_tokens) || 0;
-          reportedUsage.samples = 1;
+          fallbackTotalUsage = {
+            inputTokens: Math.max(0, Number(tu.input_tokens) || 0),
+            outputTokens: Math.max(0, Number(tu.output_tokens) || 0),
+            cacheReadTokens: Math.max(0, Number(tu.cached_input_tokens) || 0),
+            cacheWriteTokens: Math.max(0, Number(tu.cache_write_input_tokens) || 0),
+            reasoningTokens: Math.max(0, Number(tu.reasoning_output_tokens) || 0)
+          };
         }
 
         // Only ever extract per-turn metrics from `last_token_usage` (never cumulative `total_token_usage`).
@@ -274,6 +277,7 @@ export async function parseCodexSession(filePath) {
               cacheRead: cached,
               cacheCreation: cacheWrite,
               output: out,
+              reasoning,
               totalInput,
               hadCompactionBefore: pendingCompaction,
               hasThinking: hasThinkingSinceUsage || reasoning > 0,
@@ -494,6 +498,43 @@ export async function parseCodexSession(filePath) {
     }
   });
 
+  const reportedUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    lastContextTokens: lastObservedInputTokens || 0,
+    samples: 0
+  };
+  let maxObservedInput = lastObservedInputTokens || 0;
+  if (usageTurns.length > 0) {
+    for (const t of usageTurns) {
+      reportedUsage.inputTokens += t.totalInput;
+      reportedUsage.outputTokens += t.output;
+      reportedUsage.cacheReadTokens += t.cacheRead;
+      reportedUsage.cacheWriteTokens += t.cacheCreation;
+      reportedUsage.reasoningTokens += t.reasoning || 0;
+      if (t.totalInput > maxObservedInput) maxObservedInput = t.totalInput;
+    }
+    reportedUsage.samples = usageTurns.length;
+    if (!reportedUsage.lastContextTokens) {
+      reportedUsage.lastContextTokens = usageTurns[usageTurns.length - 1].totalInput;
+    }
+  } else if (fallbackTotalUsage) {
+    reportedUsage.inputTokens = fallbackTotalUsage.inputTokens;
+    reportedUsage.outputTokens = fallbackTotalUsage.outputTokens;
+    reportedUsage.cacheReadTokens = fallbackTotalUsage.cacheReadTokens;
+    reportedUsage.cacheWriteTokens = fallbackTotalUsage.cacheWriteTokens;
+    reportedUsage.reasoningTokens = fallbackTotalUsage.reasoningTokens;
+    reportedUsage.samples = 1;
+  }
+
+  let resolvedContextWindow = contextWindow || 272_000;
+  if (maxObservedInput > resolvedContextWindow) {
+    resolvedContextWindow = maxObservedInput > 400_000 ? 1_000_000 : 400_000;
+  }
+
   return {
     agent: 'codex',
     filePath,
@@ -503,7 +544,7 @@ export async function parseCodexSession(filePath) {
     model,
     startedAt,
     endedAt: endedAt || new Date(stat.mtimeMs).toISOString(),
-    contextWindow: contextWindow || 272_000,
+    contextWindow: resolvedContextWindow,
     totalLines,
     invalidLines,
     capabilities: { ...CODEX_CAPABILITIES },

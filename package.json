@@ -1,7 +1,7 @@
 {
   "name": "ctx-surgeon",
-  "version": "0.2.0",
-  "description": "Local context X-Ray, prompt-cache cliff autopsy, Turn-0 context tax preflight, surgical JSONL session trimmer, anonymized HTML autopsy cards, and cross-agent handoff for Claude Code, Codex CLI, and Kiki.",
+  "version": "0.3.0",
+  "description": "Local context X-Ray, Dual-TTL prompt-cache cliff autopsy, subagent cost tree, multi-session fleet audit, Turn-0 preflight, surgical JSONL trimmer, and anonymized HTML/Markdown reports for Claude Code, Codex CLI, and Kiki.",
   "type": "module",
   "license": "MIT",
   "author": "xudukongju",
@@ -22,6 +22,8 @@
     "context-rot",
     "prompt-cache",
     "cache-hit-rate",
+    "cache-ttl",
+    "subagents",
     "mcp",
     "jsonl",
     "tokens",
@@ -44,6 +46,7 @@
     "src/",
     "LICENSE",
     "SECURITY.md",
+    "CHANGELOG.md",
     "README.md",
     "README.zh-CN.md"
   ],

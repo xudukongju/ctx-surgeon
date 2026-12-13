@@ -11,7 +11,8 @@ const state = {
   handoffText: '',
   preflight: null,
   preflightLoading: false,
-  preflightNoHome: false
+  preflightNoHome: false,
+  expandedSubagents: new Set()
 };
 
 const $ = (id) => document.getElementById(id);
@@ -86,8 +87,10 @@ async function loadSessions(opts = {}) {
     const data = await apiJson(`/api/sessions?agent=${encodeURIComponent(state.agentFilter)}&limit=50`);
     state.sessions = data.sessions || [];
     if (state.sessions.length === 0) {
-      select.innerHTML = '<option value="">No local sessions found</option>';
-      if (!state.isDemo) {
+      if (state.isDemo) {
+        select.innerHTML = '<option value="demo" selected>[DEMO] orders-n-plus-one-session.jsonl · 287.5 KB</option>';
+      } else {
+        select.innerHTML = '<option value="">No local sessions found</option>';
         $('emptyState').classList.remove('hidden');
         $('studioView').classList.add('hidden');
       }
@@ -97,7 +100,8 @@ async function loadSessions(opts = {}) {
     const optionsHtml = [
       ...(state.isDemo ? ['<option value="__demo__">[DEMO] orders-n-plus-one-session.jsonl · 287.5 KB</option>'] : []),
       ...state.sessions.map((s) => {
-        const label = `[${s.agent.toUpperCase()}] ${s.title.slice(0, 56)} · ${formatBytes(s.fileSize)}`;
+        const subSuffix = s.subagentCount > 0 ? ` · +${s.subagentCount} sub` : '';
+        const label = `[${s.agent.toUpperCase()}] ${s.title.slice(0, 52)}${subSuffix} · ${formatBytes(s.fileSize)}`;
         return `<option value="${escapeHtml(s.filePath)}">${escapeHtml(label)}</option>`;
       })
     ];
@@ -164,9 +168,11 @@ function renderReport() {
   $('metaTitle').textContent = state.isDemo
     ? 'orders-n-plus-one-session.jsonl'
     : (matchedSession?.title || r.meta.sessionId || 'Session');
-  $('metaModel').textContent = [r.meta.model, formatBytes(r.meta.fileSize), `${r.meta.parseMs}ms`].filter(Boolean).join(' · ');
+  const ctxWinStr = r.meta.contextWindow ? `${formatTokens(r.meta.contextWindow)} ctx` : null;
+  $('metaModel').textContent = [r.meta.model, ctxWinStr, formatBytes(r.meta.fileSize), `${r.meta.parseMs}ms`].filter(Boolean).join(' · ');
 
   const ca = r.cacheAutopsy;
+  const subTree = r.subagentTree;
   $('kpiTotal').textContent = `${formatTokens(r.totals.tokens)}t`;
   $('kpiCacheHit').textContent = ca?.hasUsageData && typeof ca.totals?.overallHitRatePct === 'number'
     ? `${ca.totals.overallHitRatePct.toFixed(1)}%`
@@ -182,6 +188,8 @@ function renderReport() {
   // Tab counts
   $('tabCountBloat').textContent = String(r.bloat.giantToolOutputs.length);
   $('tabCountCache').textContent = String(ca?.summary?.cliffCount ?? 0);
+  const subTabCount = $('tabCountSubagents');
+  if (subTabCount) subTabCount.textContent = String(subTree?.subagentCount ?? 0);
   $('tabCountRepeated').textContent = String(r.bloat.repeatedFileReads.length);
   $('tabCountAll').textContent = String(r.events.length);
 
@@ -336,6 +344,7 @@ function shortCliffTag(cause) {
   switch (cause) {
     case 'COMPACTION_RESET': return 'Compaction';
     case 'MODEL_SWITCH': return 'Model Switch';
+    case 'TTL_SILENT_DOWNGRADE_1H_TO_5M': return 'TTL 1h→5m';
     case 'TTL_GAP_1H': return 'TTL >1h';
     case 'TTL_GAP_5M': return 'TTL >5m';
     case 'UNEXPLAINED_PREFIX_BREAK': return 'Prefix Break';
@@ -344,9 +353,16 @@ function shortCliffTag(cause) {
 }
 
 function cliffBadgeClass(cause) {
-  if (cause === 'UNEXPLAINED_PREFIX_BREAK' || cause === 'MODEL_SWITCH') return 'badge-danger';
+  if (cause === 'UNEXPLAINED_PREFIX_BREAK' || cause === 'MODEL_SWITCH' || cause === 'TTL_SILENT_DOWNGRADE_1H_TO_5M') {
+    return 'badge-danger';
+  }
   if (cause === 'TTL_GAP_5M' || cause === 'TTL_GAP_1H') return 'badge-warn';
   return 'badge-neutral';
+}
+
+function formatUsdCompact(val) {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 'N/A';
+  return val < 0.01 ? `$${val.toFixed(4)}` : `$${val.toFixed(2)}`;
 }
 
 function renderCacheView(list) {
@@ -442,6 +458,22 @@ function renderCacheView(list) {
           </div>`;
       }).join('')}</div>`;
 
+  const dualTtl = ca.dualTtl;
+  const dualTtlHtml = dualTtl && dualTtl.hasDualTtlData
+    ? `<div class="dual-ttl-strip">
+        <div class="dual-ttl-metrics">
+          <span><span class="cache-stat-label">5m Writes</span> <strong class="mono">${formatTokens(dualTtl.total5mWriteTokens || 0)}t</strong>${dualTtl.estimated5mWriteCostUsd !== null ? ` <span class="mono-muted">(${escapeHtml(formatUsdCompact(dualTtl.estimated5mWriteCostUsd))})</span>` : ''}</span>
+          <span><span class="cache-stat-label">1h Writes</span> <strong class="mono">${formatTokens(dualTtl.total1hWriteTokens || 0)}t</strong>${dualTtl.estimated1hWriteCostUsd !== null ? ` <span class="mono-muted">(${escapeHtml(formatUsdCompact(dualTtl.estimated1hWriteCostUsd))})</span>` : ''}</span>
+          ${dualTtl.estimated1hPremiumVs5mUsd !== null && dualTtl.total1hWriteTokens > 0 ? `<span><span class="cache-stat-label">1h Premium</span> <strong class="mono">${escapeHtml(formatUsdCompact(dualTtl.estimated1hPremiumVs5mUsd))}</strong></span>` : ''}
+        </div>
+        <div>
+          ${dualTtl.downgradeCount > 0
+            ? `<span class="badge badge-danger">1h &rarr; 5m Silent Downgrade &times;${escapeHtml(dualTtl.downgradeCount)}${dualTtl.estimatedDowngradeWasteUsd !== null ? ` · ~${escapeHtml(formatUsdCompact(dualTtl.estimatedDowngradeWasteUsd))} waste` : ''}</span>`
+            : '<span class="badge badge-neutral">No 1h &rarr; 5m Downgrade</span>'}
+        </div>
+      </div>`
+    : '';
+
   list.innerHTML = `
     <div class="cache-view">
       <div class="cache-summary-bar">
@@ -468,6 +500,8 @@ function renderCacheView(list) {
           <span class="cache-stat-val mono ${cliffs.length > 0 ? 'danger-text' : ''}">${formatTokens(ca.summary.totalExtraTokens)}t · ${escapeHtml(usdText)}</span>
         </div>
       </div>
+
+      ${dualTtlHtml}
 
       <div class="cache-chart-box" id="cacheChartBox">
         <div class="cache-chart-head">
@@ -504,10 +538,11 @@ function renderCacheView(list) {
         const idx = Number(dot.getAttribute('data-turn-idx'));
         const t = turns[idx];
         if (!t) return;
+        const ttlTag = t.ttlTier ? ` · TTL ${t.ttlTier}` : '';
         tip.innerHTML = `
           <div class="mono" style="font-weight:700;margin-bottom:3px">Turn ${t.turnIndex} · Hit ${t.hitRatePct.toFixed(1)}%${t.isCliff ? ` · ${escapeHtml(shortCliffTag(t.cliffCause))}` : ''}</div>
           <div class="mono-muted">Read ${formatTokens(t.cacheRead)}t · Create ${formatTokens(t.cacheCreation)}t · Uncached ${formatTokens(t.uncachedInput)}t</div>
-          <div class="mono-muted">${escapeHtml(t.model || 'unknown')}${t.gapSec !== null ? ` · gap ${formatGapSec(t.gapSec)}` : ''}</div>
+          <div class="mono-muted">${escapeHtml(t.model || 'unknown')}${escapeHtml(ttlTag)}${t.gapSec !== null ? ` · gap ${formatGapSec(t.gapSec)}` : ''}</div>
         `;
         tip.classList.remove('hidden');
         const rect = box.getBoundingClientRect();
@@ -637,6 +672,120 @@ function renderPreflightView(list) {
   $('refreshPreflightBtn')?.addEventListener('click', () => loadPreflight(true));
 }
 
+function renderSubagentsView(list) {
+  const st = state.report?.subagentTree;
+  if (!st || !st.hasSubagents) {
+    list.innerHTML = '<div class="empty-list">No sibling subagent logs linked to this session. Claude Code subagents under &lt;sessionId&gt;/subagents/agent-*.jsonl are grouped automatically.</div>';
+    return;
+  }
+
+  const tot = st.totals;
+  const totalTok = Math.max(1, tot.totalTreeTokens || 0);
+  const rootPct = Math.max(0, Math.min(100, (tot.rootTokens / totalTok) * 100));
+  const subPct = Math.max(0, Math.min(100, (tot.subagentTokens / totalTok) * 100));
+  const taxCostText = tot.hiddenSubagentTaxCostPct !== null
+    ? `${tot.hiddenSubagentTaxCostPct}% est. ref USD (${formatUsdCompact(tot.subagentCostUsd)} / ${formatUsdCompact(tot.totalTreeCostUsd)})`
+    : 'ref pricing partial';
+
+  const alertsHtml = st.alerts.length > 0
+    ? `<div class="subagent-alerts">${st.alerts.map((a) => {
+        const cls = a.severity === 'high' ? 'badge-danger' : 'badge-warn';
+        return `<div class="subagent-alert-row"><span class="badge ${cls}">${escapeHtml(a.code)}</span><span>${escapeHtml(a.message)}</span></div>`;
+      }).join('')}</div>`
+    : '';
+
+  const root = st.root;
+  const rootRow = `
+    <div class="subagent-node is-root">
+      <div class="subagent-node-head">
+        <div class="subagent-node-id">
+          <span class="badge badge-accent">Root</span>
+          <span class="mono subagent-name">${escapeHtml(state.isDemo ? 'orders-n-plus-one-session' : (root.sessionId || 'parent'))}</span>
+          <span class="mono-muted">${escapeHtml(root.model || 'unknown')}</span>
+        </div>
+        <div class="subagent-node-metrics mono">
+          <span>${root.turnCount}t</span>
+          <strong>${formatTokens(root.totalTokens)}</strong>
+          <span>${root.overallHitRatePct !== null ? `${root.overallHitRatePct}% hit` : 'N/A'}</span>
+          <span>${escapeHtml(formatUsdCompact(root.estimatedCostUsd))}</span>
+        </div>
+      </div>
+    </div>`;
+
+  const childRows = st.children.map((child) => {
+    const key = String(child.agentId || child.filePath || '');
+    const expanded = state.expandedSubagents.has(key);
+    const flagsHtml = child.alerts.length > 0
+      ? child.alerts.map((code) => `<span class="badge ${code === 'SUBAGENT_MODEL_DRIFT' ? 'badge-danger' : 'badge-warn'}">${escapeHtml(code.replace(/^SUBAGENT_/, ''))}</span>`).join('')
+      : '';
+    return `
+      <div class="subagent-node${expanded ? ' is-expanded' : ''}" data-subagent-key="${escapeHtml(key)}">
+        <button class="subagent-node-head subagent-toggle" type="button" aria-expanded="${expanded}">
+          <div class="subagent-node-id">
+            <span class="tree-caret mono">${expanded ? '−' : '+'}</span>
+            <span class="mono subagent-name">${escapeHtml(child.agentId)}</span>
+            <span class="mono-muted">${escapeHtml(child.model || 'unknown')}</span>
+            ${flagsHtml}
+          </div>
+          <div class="subagent-node-metrics mono">
+            <span>${child.turnCount}t</span>
+            <strong>${formatTokens(child.totalTokens)}</strong>
+            <span class="${child.overallHitRatePct !== null && child.overallHitRatePct < 25 ? 'danger-text' : ''}">${child.overallHitRatePct !== null ? `${child.overallHitRatePct}% hit` : 'N/A'}</span>
+            <span>${escapeHtml(formatUsdCompact(child.estimatedCostUsd))}</span>
+          </div>
+        </button>
+        ${expanded ? `
+          <div class="subagent-node-detail mono">
+            <span>Cache Read ${formatTokens(child.cacheReadTokens)}t</span>
+            <span>Cache Write ${formatTokens(child.cacheCreationTokens)}t</span>
+            <span>Uncached ${formatTokens(child.uncachedInputTokens)}t</span>
+            <span>Output ${formatTokens(child.outputTokens)}t</span>
+            <span>Cliffs ${child.cliffCount}</span>
+            ${child.downgradeCount > 0 ? `<span class="danger-text">1h→5m ×${child.downgradeCount}</span>` : ''}
+          </div>` : ''}
+      </div>`;
+  }).join('');
+
+  list.innerHTML = `
+    <div class="subagent-view">
+      <div class="preflight-bar-card">
+        <div class="preflight-bar-top">
+          <div>
+            <span class="cache-stat-label">Hidden Subagent Tax</span>
+            <div class="preflight-total mono">${tot.hiddenSubagentTaxTokensPct}% <span class="mono-muted" style="font-size:13px;font-weight:500">of tree tokens · ${escapeHtml(taxCostText)}</span></div>
+          </div>
+          <span class="badge ${tot.hiddenSubagentTaxTokensPct >= 35 ? 'badge-danger' : 'badge-accent'}">${st.subagentCount} subagent(s)</span>
+        </div>
+        <div class="preflight-stack-bar">
+          ${rootPct > 0 ? `<div class="pf-seg-inst" style="width:${rootPct.toFixed(1)}%"></div>` : ''}
+          ${subPct > 0 ? `<div class="pf-seg-mcp" style="width:${subPct.toFixed(1)}%"></div>` : ''}
+        </div>
+        <div class="preflight-legend">
+          <span><span class="legend-swatch" style="background:var(--accent)"></span>Root Session <strong class="mono">${formatTokens(tot.rootTokens)}t</strong></span>
+          <span><span class="legend-swatch" style="background:var(--danger)"></span>Subagents <strong class="mono">${formatTokens(tot.subagentTokens)}t</strong></span>
+        </div>
+      </div>
+      ${alertsHtml}
+      <div class="subagent-tree-list">
+        ${rootRow}
+        ${childRows}
+      </div>
+      <div class="cache-footnote">Click any subagent row to inspect token cache breakdown. ${escapeHtml(state.report.cacheAutopsy?.summary?.pricingNote || '')}</div>
+    </div>
+  `;
+
+  list.querySelectorAll('.subagent-toggle').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const node = btn.closest('[data-subagent-key]');
+      const key = node?.getAttribute('data-subagent-key');
+      if (!key) return;
+      if (state.expandedSubagents.has(key)) state.expandedSubagents.delete(key);
+      else state.expandedSubagents.add(key);
+      renderSubagentsView(list);
+    });
+  });
+}
+
 function renderTargetList() {
   const r = state.report;
   const list = $('targetList');
@@ -644,11 +793,16 @@ function renderTargetList() {
 
   const quickActions = $('trimQuickActions');
   if (quickActions) {
-    quickActions.classList.toggle('hidden', state.activeTab === 'cache' || state.activeTab === 'preflight');
+    quickActions.classList.toggle('hidden', state.activeTab === 'cache' || state.activeTab === 'subagents' || state.activeTab === 'preflight');
   }
 
   if (state.activeTab === 'cache') {
     renderCacheView(list);
+    return;
+  }
+
+  if (state.activeTab === 'subagents') {
+    renderSubagentsView(list);
     return;
   }
 
@@ -888,6 +1042,51 @@ async function handleExportReport() {
   }
 }
 
+async function copyTextSafe(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(ta);
+  return ok;
+}
+
+async function handleCopyIssueMarkdown() {
+  if (!state.report) return;
+  const btn = $('copyIssueMdBtn');
+  btn.disabled = true;
+  try {
+    const res = await apiJson('/api/report', {
+      method: 'POST',
+      body: JSON.stringify({ file: state.activeFile, demo: state.isDemo, format: 'md', anonymize: true })
+    });
+    const copied = await copyTextSafe(res.markdown);
+    if (copied) {
+      btn.textContent = 'Copied Issue Markdown';
+      setTimeout(() => { btn.textContent = 'Copy Issue Markdown'; }, 1600);
+    }
+    showReceiptDetails(copied ? 'GitHub Issue Markdown copied' : 'Markdown ready (clipboard blocked)', [
+      `${formatBytes(res.stats.bytes)} · ${res.stats.cliffCount} cliff(s) · ${res.stats.subagentCount || 0} subagent(s) · anonymized`
+    ], !copied);
+  } catch (err) {
+    showReceipt(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function handleArchive() {
   if (!state.report) return;
   try {
@@ -991,6 +1190,7 @@ function bindEvents() {
   $('forkBtn').addEventListener('click', handleFork);
   $('archiveBtn').addEventListener('click', handleArchive);
   $('exportReportBtn').addEventListener('click', handleExportReport);
+  $('copyIssueMdBtn')?.addEventListener('click', handleCopyIssueMarkdown);
   $('handoffBtn').addEventListener('click', () => openHandoffDrawer(state.handoffTarget));
 
   $('closeDrawerBtn').addEventListener('click', closeHandoffDrawer);
@@ -1023,13 +1223,14 @@ initTheme();
 bindEvents();
 const params = new URLSearchParams(window.location.search);
 const initialTab = params.get('tab');
-if (initialTab && ['bloat', 'cache', 'repeated', 'all', 'preflight'].includes(initialTab)) {
+if (initialTab && ['bloat', 'cache', 'subagents', 'repeated', 'all', 'preflight'].includes(initialTab)) {
   state.activeTab = initialTab;
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === initialTab);
   });
 }
-if (params.get('demo') === '1') {
+const metaDemo = document.querySelector('meta[name="ctx-surgeon-demo"]')?.getAttribute('content') === '1';
+if (params.get('demo') === '1' || metaDemo) {
   analyzeFile('demo', true).then(() => loadSessions());
 } else {
   loadSessions();

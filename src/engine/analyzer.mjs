@@ -1,5 +1,7 @@
 import { parseSession } from '../adapters/index.mjs';
+import { findSiblingSubagentFiles } from '../discovery.mjs';
 import { analyzeCacheCliffs } from './cache.mjs';
+import { analyzeSubagentTree } from './subagent-tree.mjs';
 
 export const DEFAULT_GIANT_THRESHOLD = 5000;
 export const DEFAULT_REPEATED_READ_MIN = 3;
@@ -169,6 +171,25 @@ export async function analyzeSession(input, options = {}) {
 
   const timeline = buildFlameTimeline(annotatedEvents, totalTokens);
   const cacheAutopsy = analyzeCacheCliffs(session);
+
+  let subagentSources = [];
+  if (options.includeSubagentTree !== false) {
+    if (Array.isArray(options.subagentSessions) && options.subagentSessions.length > 0) {
+      subagentSources = options.subagentSessions;
+    } else if (Array.isArray(session.subagentSessions) && session.subagentSessions.length > 0) {
+      subagentSources = session.subagentSessions;
+    } else if (Array.isArray(options.subagentFiles) && options.subagentFiles.length > 0) {
+      subagentSources = options.subagentFiles;
+    } else if (typeof input === 'string' && (session.agent === 'claude' || session.agent === 'kiki') && !session.isSidechain) {
+      subagentSources = await findSiblingSubagentFiles(input, session.sessionId);
+    }
+  }
+
+  const subagentTree = await analyzeSubagentTree(session, subagentSources, {
+    parentCacheAutopsy: cacheAutopsy,
+    ...(options.subagentTreeOptions || {})
+  });
+
   const parseMs = Math.round(performance.now() - t0);
 
   return {
@@ -182,6 +203,9 @@ export async function analyzeSession(input, options = {}) {
       endedAt: session.endedAt,
       fileSize: session.fileSize,
       contextWindow: session.contextWindow,
+      isSidechain: Boolean(session.isSidechain),
+      agentId: session.agentId ?? null,
+      parentSessionId: session.parentSessionId ?? null,
       totalLines: session.totalLines,
       invalidLines: session.invalidLines,
       eventCount: session.events.length,
@@ -190,6 +214,7 @@ export async function analyzeSession(input, options = {}) {
     capabilities: session.capabilities,
     reportedUsage: session.reportedUsage,
     cacheAutopsy,
+    subagentTree,
     thresholds: {
       giantToolOutput: giantThreshold,
       repeatedReadMin

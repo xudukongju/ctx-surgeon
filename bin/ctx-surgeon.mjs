@@ -5,15 +5,18 @@ import { parseArgs } from 'node:util';
 import { spawn } from 'node:child_process';
 import { discoverSessions } from '../src/discovery.mjs';
 import { analyzeSession } from '../src/engine/analyzer.mjs';
-import { formatGapDuration } from '../src/engine/cache.mjs';
+import { formatGapDuration, CAUSE_LABELS } from '../src/engine/cache.mjs';
 import { scanTurn0Preflight } from '../src/engine/preflight.mjs';
 import { generateHtmlReport } from '../src/engine/report.mjs';
+import { generateMarkdownReport } from '../src/engine/markdown-report.mjs';
+import { summarizeFleet, formatFleetSummaryMarkdown } from '../src/engine/fleet.mjs';
 import { forkCleanSession, trimInPlaceWithBackup, archiveSnapshot } from '../src/engine/surgeon.mjs';
 import { generateHandoffPack } from '../src/engine/handoff.mjs';
 import { startServer } from '../src/server.mjs';
+import { buildDemoReport } from '../src/utils/demo.mjs';
 import { formatTokens, formatBytes } from '../src/utils/tokens.mjs';
 
-const CLI_VERSION = '0.2.0';
+const CLI_VERSION = '0.3.0';
 
 const USE_COLOR = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
 const c = {
@@ -26,15 +29,16 @@ const c = {
 };
 
 function printHelp() {
-  console.log(`${c.bold('ctx-surgeon')} v${CLI_VERSION} — Local Context X-Ray, Prompt-Cache Autopsy, Turn-0 Preflight & Surgical Trimmer
+  console.log(`${c.bold('ctx-surgeon')} v${CLI_VERSION} — Local Context X-Ray, Dual-TTL Cache Autopsy, Subagent Tree & Surgical Trimmer
 
 ${c.bold('Usage:')}
-  ctx-surgeon [ui] [--port 4318] [--dir <path>] [--no-open]
-  ctx-surgeon scan [--agent claude|codex|kiki] [--dir <path>] [--limit 20] [--sort mtime|size] [--json]
-  ctx-surgeon inspect <file> [--gt 5000] [--json]
-  ctx-surgeon cache <file> [--json]
+  ctx-surgeon [ui] [--port 4318] [--dir <path>] [--demo] [--no-open]
+  ctx-surgeon scan [--agent claude|codex|kiki] [--dir <path>] [--limit 20] [--sort mtime|size] [--include-subagents] [--json]
+  ctx-surgeon inspect <file | --demo> [--gt 5000] [--tree] [--json]
+  ctx-surgeon cache <file | --demo> [--json]
   ctx-surgeon preflight [dir] [--json] [--no-home]
-  ctx-surgeon report <file> [--out <path>] [--no-anonymize]
+  ctx-surgeon report <file | --demo> [--format html|md] [--out <path>] [--no-anonymize]
+  ctx-surgeon summary [--days 7|30] [--agent all|claude|codex|kiki] [--dir <path>] [--limit 200] [--json | --md]
   ctx-surgeon trim <file> [--gt 5000] [--dedupe-reads] [--ids <a,b>] [--fork | --in-place] [--out <path>] [--dry-run]
   ctx-surgeon handoff <file> [--to claude|codex|markdown] [--ids <a,b>] [--out <path>]
   ctx-surgeon archive <file> [--dir <backupDir>]
@@ -42,7 +46,7 @@ ${c.bold('Usage:')}
 ${c.bold('Guarantees:')}
   - 100% local (127.0.0.1 only, zero telemetry, zero API keys, zero runtime dependencies)
   - Safe fork by default; --in-place always creates a verified .bak backup first
-  - Shareable HTML reports are anonymized, offline, and script-free by default
+  - Shareable HTML and GitHub Issue Markdown reports are anonymized, offline, and script-free by default
   - Kiki wire.jsonl is treated as read-only (X-Ray, Cache Autopsy, Handoff Pack, Report, and Archive supported)
 `);
 }
@@ -71,6 +75,7 @@ async function runUi(argv) {
     options: {
       port: { type: 'string', short: 'p', default: '4318' },
       dir: { type: 'string' },
+      demo: { type: 'boolean', default: false },
       'no-open': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false }
     }
@@ -80,14 +85,16 @@ async function runUi(argv) {
   const srv = await startServer({
     port: Number(values.port) || 4318,
     defaultDir: values.dir,
-    extraDirs: values.dir ? [values.dir] : []
+    extraDirs: values.dir ? [values.dir] : [],
+    demo: Boolean(values.demo)
   });
 
-  console.log(`\n  ${c.bold('ctx-surgeon')} surgical workbench running locally`);
-  console.log(`  ${c.teal(srv.url)}  ${c.dim('(loopback 127.0.0.1 only · press Ctrl+C to stop)')}\n`);
+  const openUrl = values.demo ? `${srv.url}/?demo=1` : srv.url;
+  console.log(`\n  ${c.bold('ctx-surgeon')} surgical workbench running locally${values.demo ? c.teal(' [demo mode]') : ''}`);
+  console.log(`  ${c.teal(openUrl)}  ${c.dim('(loopback 127.0.0.1 only · press Ctrl+C to stop)')}\n`);
 
   if (!values['no-open']) {
-    openBrowser(srv.url);
+    openBrowser(openUrl);
   }
 
   const shutdown = async () => {
@@ -107,6 +114,7 @@ async function runScan(argv) {
       file: { type: 'string' },
       limit: { type: 'string', short: 'n', default: '20' },
       sort: { type: 'string', default: 'mtime' },
+      'include-subagents': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false }
     }
@@ -118,7 +126,8 @@ async function runScan(argv) {
     dir: values.dir,
     file: values.file,
     limit: Number(values.limit) || 20,
-    sort: values.sort
+    sort: values.sort,
+    includeSubagents: Boolean(values['include-subagents'])
   });
 
   if (values.json) {
@@ -132,14 +141,53 @@ async function runScan(argv) {
     return;
   }
 
-  const header = `${'AGENT'.padEnd(8)} ${'SIZE'.padStart(9)}  ${'UPDATED'.padEnd(16)}  ${'MODEL'.padEnd(20)}  PATH`;
+  const header = `${'AGENT'.padEnd(8)} ${'SIZE'.padStart(9)}  ${'SUB'.padStart(4)}  ${'UPDATED'.padEnd(16)}  ${'MODEL'.padEnd(20)}  PATH`;
   console.log(c.dim(header));
   for (const s of res.sessions) {
     const updated = new Date(s.mtimeMs).toISOString().slice(0, 16).replace('T', ' ');
     const model = String(s.model || '-').slice(0, 20).padEnd(20);
     const agentTag = s.agent.toUpperCase().padEnd(8);
     const sizeCol = formatBytes(s.fileSize).padStart(9);
-    console.log(`${c.teal(agentTag)} ${sizeCol}  ${updated}  ${c.dim(model)}  ${s.filePath}`);
+    const subCol = s.isSidechain
+      ? 'sub'.padStart(4)
+      : (s.subagentCount > 0 ? `+${s.subagentCount}`.padStart(4) : '-'.padStart(4));
+    console.log(`${c.teal(agentTag)} ${sizeCol}  ${s.subagentCount > 0 ? c.yellow(subCol) : c.dim(subCol)}  ${updated}  ${c.dim(model)}  ${s.filePath}`);
+  }
+}
+
+function renderSubagentTreeCli(subTree) {
+  if (!subTree || !subTree.hasSubagents) {
+    console.log(`\n${c.bold('5. Subagent Cost & Cache Tree')}: ${c.dim('No sibling subagent logs detected.')}`);
+    return;
+  }
+  const totals = subTree.totals;
+  const taxCost = totals.hiddenSubagentTaxCostPct !== null
+    ? ` · ${totals.hiddenSubagentTaxCostPct}% est. ref USD`
+    : '';
+  console.log(
+    `\n${c.bold('5. Subagent Cost & Cache Tree')}: ${c.yellow(`${subTree.subagentCount} subagent(s)`)} · ` +
+    `Hidden Subagent Tax: ${c.bold(`${totals.hiddenSubagentTaxTokensPct}%`)} tokens${taxCost}`
+  );
+  const root = subTree.root;
+  const fmtUsd = (v) => (typeof v === 'number' ? `$${v < 0.01 ? v.toFixed(4) : v.toFixed(2)}` : 'n/a');
+  const fmtHit = (v) => (v !== null && v !== undefined ? `${v}%` : 'N/A');
+  console.log(
+    `  ${c.bold('ROOT'.padEnd(24))} ${String(root.model || 'unknown').padEnd(20)} ` +
+    `${formatTokens(root.totalTokens).padStart(8)}t  hit=${fmtHit(root.overallHitRatePct).padStart(6)}  ref=${fmtUsd(root.estimatedCostUsd).padStart(8)}`
+  );
+  for (const child of subTree.children) {
+    const flags = child.alerts.length > 0 ? `  ${c.red(`[${child.alerts.join(', ')}]`)}` : '';
+    console.log(
+      `  ${c.dim('└')} ${String(child.agentId).slice(0, 22).padEnd(22)} ${String(child.model || 'unknown').padEnd(20)} ` +
+      `${formatTokens(child.totalTokens).padStart(8)}t  hit=${fmtHit(child.overallHitRatePct).padStart(6)}  ref=${fmtUsd(child.estimatedCostUsd).padStart(8)}${flags}`
+    );
+  }
+  if (subTree.alerts.length > 0) {
+    console.log(`\n  ${c.yellow('Alerts:')}`);
+    for (const a of subTree.alerts) {
+      const badge = a.severity === 'high' ? c.red(`[${a.code}]`) : c.yellow(`[${a.code}]`);
+      console.log(`    ${badge} ${a.message}`);
+    }
   }
 }
 
@@ -149,14 +197,17 @@ async function runInspect(argv) {
     allowPositionals: true,
     options: {
       gt: { type: 'string', default: '5000' },
+      demo: { type: 'boolean', default: false },
+      tree: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false }
     }
   });
-  if (values.help || positionals.length === 0) return printHelp();
+  if (values.help || (!values.demo && positionals.length === 0)) return printHelp();
 
-  const filePath = path.resolve(positionals[0]);
-  const report = await analyzeSession(filePath, { giantThreshold: Number(values.gt) || 5000 });
+  const report = values.demo
+    ? await buildDemoReport()
+    : await analyzeSession(path.resolve(positionals[0]), { giantThreshold: Number(values.gt) || 5000 });
 
   if (values.json) {
     // Emit structured report without duplicating full verbose event arrays when huge
@@ -165,6 +216,7 @@ async function runInspect(argv) {
       capabilities: report.capabilities,
       reportedUsage: report.reportedUsage,
       cacheAutopsy: report.cacheAutopsy,
+      subagentTree: report.subagentTree,
       thresholds: report.thresholds,
       totals: report.totals,
       breakdown: report.breakdown,
@@ -232,17 +284,28 @@ async function runInspect(argv) {
       `Cliffs: ${ca.summary.cliffCount > 0 ? c.red(String(ca.summary.cliffCount)) : c.green('0')}` +
       `${ca.summary.totalExtraTokens > 0 ? ` (${formatTokens(ca.summary.totalExtraTokens)}t extra${usdStr})` : ''}`
     );
+    if (ca.dualTtl?.hasDualTtlData) {
+      const dt = ca.dualTtl;
+      console.log(
+        `  ${c.dim(`Dual-TTL Writes: 5m=${formatTokens(dt.total5mWriteTokens)}t · 1h=${formatTokens(dt.total1hWriteTokens)}t`)}` +
+        (dt.downgradeCount > 0 ? `  ${c.red(`1h->5m silent downgrades: ${dt.downgradeCount}`)}` : '')
+      );
+    }
     for (const cl of ca.cliffs.slice(0, 6)) {
       const gap = cl.gapSec !== null ? ` gap=${formatGapDuration(cl.gapSec)}` : '';
       const usd = cl.estimatedExtraUsd !== null ? ` ~$${cl.estimatedExtraUsd.toFixed(4)}` : '';
       console.log(
-        `  ${c.red(`T${cl.turnIndex}`.padEnd(6))} ${cl.cause.padEnd(24)} ` +
+        `  ${c.red(`T${cl.turnIndex}`.padEnd(6))} ${cl.cause.padEnd(28)} ` +
         `${cl.prevHitRatePct.toFixed(1)}% -> ${cl.hitRatePct.toFixed(1)}%  ` +
         `+${formatTokens(cl.extraUncachedTokens)}t${usd}${c.dim(gap)}`
       );
     }
   } else {
     console.log(`\n${c.bold('4. Prompt-Cache Autopsy')}: ${c.dim('No per-turn prompt-cache usage records in this log.')}`);
+  }
+
+  if (values.tree || report.subagentTree?.hasSubagents) {
+    renderSubagentTreeCli(report.subagentTree);
   }
 
   if (!report.capabilities.forkTrim) {
@@ -256,14 +319,16 @@ async function runCache(argv) {
     args: argv,
     allowPositionals: true,
     options: {
+      demo: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false }
     }
   });
-  if (values.help || positionals.length === 0) return printHelp();
+  if (values.help || (!values.demo && positionals.length === 0)) return printHelp();
 
-  const filePath = path.resolve(positionals[0]);
-  const report = await analyzeSession(filePath);
+  const report = values.demo
+    ? await buildDemoReport()
+    : await analyzeSession(path.resolve(positionals[0]));
   const ca = report.cacheAutopsy;
 
   if (values.json) {
@@ -293,6 +358,15 @@ async function runCache(argv) {
       `Uncached Input: ${formatTokens(ca.totals.uncachedInput)}t  ·  Peak Cached Prefix: ${formatTokens(ca.totals.peakCacheRead)}t`
     )
   );
+  if (ca.dualTtl?.hasDualTtlData) {
+    const dt = ca.dualTtl;
+    const downgradeStr = dt.downgradeCount > 0
+      ? c.red(`1h -> 5m Silent Downgrades: ${dt.downgradeCount}${dt.estimatedDowngradeWasteUsd !== null ? ` (~$${dt.estimatedDowngradeWasteUsd.toFixed(4)} waste)` : ''}`)
+      : c.green('1h -> 5m Silent Downgrades: 0');
+    console.log(
+      `Dual-TTL: 5m=${formatTokens(dt.total5mWriteTokens)}t  ·  1h=${formatTokens(dt.total1hWriteTokens)}t  ·  ${downgradeStr}`
+    );
+  }
 
   if (ca.cliffs.length === 0) {
     console.log(`\n${c.green('No prompt-cache cliffs detected.')}\n`);
@@ -304,7 +378,7 @@ async function runCache(argv) {
     const usd = cl.estimatedExtraUsd !== null ? `$${cl.estimatedExtraUsd.toFixed(4)}` : 'n/a';
     const gap = cl.gapSec !== null ? formatGapDuration(cl.gapSec) : '-';
     console.log(
-      `  ${c.red(`T${cl.turnIndex}`.padEnd(5))} ${c.bold(cl.cause.padEnd(25))} ` +
+      `  ${c.red(`T${cl.turnIndex}`.padEnd(5))} ${c.bold(cl.cause.padEnd(28))} ` +
       `${`${cl.prevHitRatePct.toFixed(1)}% -> ${cl.hitRatePct.toFixed(1)}%`.padEnd(16)} ` +
       `extra=${formatTokens(cl.extraUncachedTokens).padStart(7)}t  ref=${usd.padStart(8)}  gap=${gap}`
     );
@@ -378,29 +452,116 @@ async function runReport(argv) {
     args: argv,
     allowPositionals: true,
     options: {
+      demo: { type: 'boolean', default: false },
+      format: { type: 'string', short: 'f', default: 'html' },
       out: { type: 'string', short: 'o' },
       'no-anonymize': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false }
     }
   });
-  if (values.help || positionals.length === 0) return printHelp();
+  if (values.help || (!values.demo && positionals.length === 0)) return printHelp();
 
-  const filePath = path.resolve(positionals[0]);
-  const report = await analyzeSession(filePath);
-  const card = generateHtmlReport(report, { anonymize: !values['no-anonymize'] });
+  const fmt = String(values.format || 'html').toLowerCase();
+  if (fmt !== 'html' && fmt !== 'md' && fmt !== 'markdown') {
+    throw new Error(`Unsupported report format "${values.format}". Use --format html or --format md.`);
+  }
+
+  const report = values.demo
+    ? await buildDemoReport()
+    : await analyzeSession(path.resolve(positionals[0]));
+
+  const isMd = fmt === 'md' || fmt === 'markdown';
+  const result = isMd
+    ? generateMarkdownReport(report, { anonymize: !values['no-anonymize'] })
+    : generateHtmlReport(report, { anonymize: !values['no-anonymize'] });
+  const body = isMd ? result.markdown : result.html;
 
   if (values.out && values.out !== '-') {
     const outPath = path.resolve(values.out);
     await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
-    await fs.promises.writeFile(outPath, card.html, 'utf8');
+    await fs.promises.writeFile(outPath, body, 'utf8');
     console.log(
-      `${c.green('Autopsy HTML card written:')} ${outPath} ` +
-      `(${formatBytes(card.stats.bytes)}, ${card.stats.anonymized ? 'anonymized' : 'unanonymized'}, ` +
-      `${card.stats.cliffCount} cache cliff(s))`
+      `${c.green(isMd ? 'Autopsy Markdown report written:' : 'Autopsy HTML card written:')} ${outPath} ` +
+      `(${formatBytes(result.stats.bytes)}, ${result.stats.anonymized ? 'anonymized' : 'unanonymized'}, ` +
+      `${result.stats.cliffCount} cache cliff(s))`
     );
   } else {
-    process.stdout.write(card.html);
+    process.stdout.write(body);
   }
+}
+
+async function runSummary(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      days: { type: 'string', default: '7' },
+      agent: { type: 'string', short: 'a', default: 'all' },
+      dir: { type: 'string' },
+      limit: { type: 'string', short: 'n', default: '200' },
+      json: { type: 'boolean', default: false },
+      md: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false }
+    }
+  });
+  if (values.help) return printHelp();
+
+  const summary = await summarizeFleet({
+    days: Number(values.days) || 7,
+    agent: values.agent,
+    dir: values.dir,
+    limit: Number(values.limit) || 200
+  });
+
+  if (values.json) {
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+
+  if (values.md) {
+    process.stdout.write(formatFleetSummaryMarkdown(summary, { anonymize: true }));
+    return;
+  }
+
+  const t = summary.totals;
+  console.log(`\n${c.bold(`Fleet Audit — Last ${summary.windowDays} Day(s)`)}  ${c.dim(`scope=${summary.agentFilter}`)}`);
+  console.log(
+    `Sessions: ${c.bold(String(summary.analyzedSessions))} analyzed` +
+    `${summary.skippedCount > 0 ? c.dim(` (${summary.skippedCount} skipped)`) : ''}  ·  ` +
+    `Claude ${summary.byAgent.claude.sessions} · Codex ${summary.byAgent.codex.sessions} · Kiki ${summary.byAgent.kiki.sessions}`
+  );
+  console.log(
+    `Cache Hit: ${c.teal(t.weightedHitRatePct !== null ? `${t.weightedHitRatePct}%` : 'N/A')} weighted  ·  ` +
+    `Cliffs: ${t.cliffCount > 0 ? c.red(String(t.cliffCount)) : c.green('0')} ` +
+    `(${formatTokens(t.totalExtraTokens)}t extra${t.totalEstimatedExtraUsd !== null ? `, ~$${t.totalEstimatedExtraUsd.toFixed(2)} ref` : ''})`
+  );
+  console.log(
+    `Dual-TTL 1h->5m Downgrades: ${t.downgradeCount > 0 ? c.red(String(t.downgradeCount)) : c.green('0')}  ·  ` +
+    `Subagents: ${c.yellow(String(t.totalSubagentCount))} across ${t.sessionsWithSubagents} session(s) ` +
+    `(Hidden Tax: ${c.bold(`${t.hiddenSubagentTaxTokensPct}%`)} tokens)`
+  );
+
+  const causeEntries = Object.entries(t.cliffsByCause || {}).sort((a, b) => b[1] - a[1]);
+  if (causeEntries.length > 0) {
+    console.log(`\n${c.bold('Cache Cliffs by Root Cause')}`);
+    for (const [cause, count] of causeEntries) {
+      console.log(`  ${String(count).padStart(4)}  ${c.bold(CAUSE_LABELS[cause] || cause)}  ${c.dim(cause)}`);
+    }
+  }
+
+  if (summary.topProblemSessions.length > 0) {
+    console.log(`\n${c.bold('Top Problem Sessions')}`);
+    for (const s of summary.topProblemSessions.slice(0, 8)) {
+      const hit = s.overallHitRatePct !== null ? `${s.overallHitRatePct}%` : 'N/A';
+      const usd = typeof s.estimatedExtraUsd === 'number' ? `~$${s.estimatedExtraUsd.toFixed(2)}` : 'n/a';
+      console.log(
+        `  ${c.teal(s.agent.toUpperCase().padEnd(7))} ${s.sessionLabel.padEnd(18)} ` +
+        `hit=${hit.padStart(6)}  cliffs=${String(s.cliffCount).padStart(2)}  ` +
+        `1h->5m=${String(s.downgradeCount).padStart(2)}  sub=${String(s.subagentCount).padStart(2)}  ` +
+        `tax=${`${s.hiddenSubagentTaxTokensPct}%`.padStart(5)}  ref=${usd}`
+      );
+    }
+  }
+  console.log(`\n${c.dim(summary.pricingNote)}\n`);
 }
 
 async function runTrim(argv) {
@@ -539,6 +700,8 @@ async function main() {
       return runPreflight(rest);
     case 'report':
       return runReport(rest);
+    case 'summary':
+      return runSummary(rest);
     case 'trim':
       return runTrim(rest);
     case 'handoff':

@@ -1,9 +1,12 @@
-export { discoverSessions, getDefaultAgentRoots } from './discovery.mjs';
+export { discoverSessions, getDefaultAgentRoots, findSiblingSubagentFiles } from './discovery.mjs';
 export { detectAgentForFile, detectAdapter, peekSession, parseSession } from './adapters/index.mjs';
 export { analyzeSession, simulateTrim, DEFAULT_GIANT_THRESHOLD, DEFAULT_REPEATED_READ_MIN } from './engine/analyzer.mjs';
-export { analyzeCacheCliffs, lookupReferencePricing, formatGapDuration, PRICING_NOTE, CAUSE_LABELS } from './engine/cache.mjs';
+export { analyzeCacheCliffs, lookupReferencePricing, estimateTurnCostUsd, formatGapDuration, PRICING_NOTE, CAUSE_LABELS } from './engine/cache.mjs';
+export { analyzeSubagentTree, SUBAGENT_ALERT_CODES, SUBAGENT_ALERT_LABELS } from './engine/subagent-tree.mjs';
 export { scanTurn0Preflight, MCP_TOKENS_PER_SERVER_HEURISTIC, PREFLIGHT_METHODOLOGY } from './engine/preflight.mjs';
 export { generateHtmlReport } from './engine/report.mjs';
+export { generateMarkdownReport, buildCacheSparkline } from './engine/markdown-report.mjs';
+export { summarizeFleet, formatFleetSummaryMarkdown } from './engine/fleet.mjs';
 export { forkCleanSession, trimInPlaceWithBackup, archiveSnapshot, validateJsonlFile, resolveTrimTargets } from './engine/surgeon.mjs';
 export { generateHandoffPack } from './engine/handoff.mjs';
 export { startServer, createAppServer } from './server.mjs';

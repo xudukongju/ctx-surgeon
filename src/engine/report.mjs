@@ -14,12 +14,13 @@ import { formatTokens, formatBytes } from '../utils/tokens.mjs';
 import { escapeHtml, anonymizePath, anonymizeText, redactSecrets } from '../utils/redact.mjs';
 import { formatGapDuration, PRICING_NOTE, GRANULARITY_NOTE } from './cache.mjs';
 
-const REPORT_VERSION = '0.2.0';
+const REPORT_VERSION = '0.3.0';
 
 function shortCauseTag(cause) {
   switch (cause) {
     case 'COMPACTION_RESET': return 'Compaction';
     case 'MODEL_SWITCH': return 'Model Switch';
+    case 'TTL_SILENT_DOWNGRADE_1H_TO_5M': return 'TTL 1h→5m';
     case 'TTL_GAP_1H': return 'TTL >1h';
     case 'TTL_GAP_5M': return 'TTL >5m';
     case 'UNEXPLAINED_PREFIX_BREAK': return 'Prefix Break';
@@ -28,7 +29,9 @@ function shortCauseTag(cause) {
 }
 
 function causeBadgeClass(cause) {
-  if (cause === 'UNEXPLAINED_PREFIX_BREAK' || cause === 'MODEL_SWITCH') return 'badge-danger';
+  if (cause === 'UNEXPLAINED_PREFIX_BREAK' || cause === 'MODEL_SWITCH' || cause === 'TTL_SILENT_DOWNGRADE_1H_TO_5M') {
+    return 'badge-danger';
+  }
   if (cause === 'TTL_GAP_5M' || cause === 'TTL_GAP_1H') return 'badge-warn';
   return 'badge-neutral';
 }
@@ -216,6 +219,107 @@ function renderBloatStripSvg(report) {
     </div>`;
 }
 
+function anonymizeAgentId(rawId, isDemo, anonymize) {
+  const cleaned = redactSecrets(String(rawId || 'subagent')).replace(/[^A-Za-z0-9._-]/g, '');
+  if (!anonymize || isDemo) return cleaned || 'subagent';
+  if (cleaned.length <= 8) return `sub-${cleaned}`;
+  return `sub-••••${cleaned.slice(-6)}`;
+}
+
+function renderDualTtlBarHtml(dualTtl) {
+  if (!dualTtl || !dualTtl.hasDualTtlData) return '';
+  const items = [
+    `<div class="ttl-item"><span class="ttl-key">5m Writes</span><span class="mono strong">${escapeHtml(formatTokens(dualTtl.total5mWriteTokens || 0))}</span>${dualTtl.estimated5mWriteCostUsd !== null ? `<span class="muted mono">(${escapeHtml(formatUsd(dualTtl.estimated5mWriteCostUsd))})</span>` : ''}</div>`,
+    `<div class="ttl-item"><span class="ttl-key">1h Writes</span><span class="mono strong">${escapeHtml(formatTokens(dualTtl.total1hWriteTokens || 0))}</span>${dualTtl.estimated1hWriteCostUsd !== null ? `<span class="muted mono">(${escapeHtml(formatUsd(dualTtl.estimated1hWriteCostUsd))})</span>` : ''}</div>`
+  ];
+  if (dualTtl.estimated1hPremiumVs5mUsd !== null && dualTtl.total1hWriteTokens > 0) {
+    items.push(`<div class="ttl-item"><span class="ttl-key">1h Premium</span><span class="mono">${escapeHtml(formatUsd(dualTtl.estimated1hPremiumVs5mUsd))}</span></div>`);
+  }
+  if (dualTtl.downgradeCount > 0) {
+    const waste = dualTtl.estimatedDowngradeWasteUsd !== null ? ` · ~${formatUsd(dualTtl.estimatedDowngradeWasteUsd)} waste` : '';
+    items.push(`<div class="ttl-item"><span class="badge badge-danger">1h → 5m Silent Downgrade ×${escapeHtml(dualTtl.downgradeCount)}${escapeHtml(waste)}</span></div>`);
+  } else {
+    items.push(`<div class="ttl-item"><span class="badge badge-neutral">No 1h → 5m Downgrade</span></div>`);
+  }
+  return `<div class="ttl-bar" aria-label="Dual-TTL ephemeral cache write breakdown">${items.join('')}</div>`;
+}
+
+function renderSubagentTreeSectionHtml(subTree, meta, isDemo, anonymize) {
+  if (!subTree || !subTree.hasSubagents) return '';
+  const totals = subTree.totals || {};
+  const taxCostPart = totals.hiddenSubagentTaxCostPct !== null
+    ? ` · ${totals.hiddenSubagentTaxCostPct}% est. ref USD`
+    : '';
+  const metaSummary = `${subTree.subagentCount} subagent(s) · Hidden Subagent Tax ${totals.hiddenSubagentTaxTokensPct}% tokens${taxCostPart}`;
+
+  const alertsHtml = Array.isArray(subTree.alerts) && subTree.alerts.length > 0
+    ? `<div class="alert-stack">${subTree.alerts.map((a) => {
+        const cls = a.severity === 'high' ? 'badge-danger' : 'badge-warn';
+        const safeMsg = anonymize ? anonymizeText(a.message, { cwd: meta.cwd }) : redactSecrets(a.message);
+        const maskedMsg = (!isDemo && anonymize && a.agentId)
+          ? safeMsg.split(a.agentId).join(anonymizeAgentId(a.agentId, isDemo, anonymize))
+          : safeMsg;
+        return `<div class="alert-row"><span class="badge ${cls}">${escapeHtml(a.code)}</span><span class="alert-text">${escapeHtml(maskedMsg)}</span></div>`;
+      }).join('')}</div>`
+    : '';
+
+  const root = subTree.root;
+  const rows = [
+    `<tr class="tree-root-row">
+      <td class="mono strong nowrap">${escapeHtml(anonymizeSessionTitle({ ...meta, demo: isDemo }, anonymize))}</td>
+      <td><span class="badge badge-neutral">Root</span></td>
+      <td class="mono nowrap">${escapeHtml(root.model || 'unknown')}</td>
+      <td class="mono num nowrap">${escapeHtml(root.turnCount)}</td>
+      <td class="mono num strong nowrap">${escapeHtml(formatTokens(root.totalTokens))}</td>
+      <td class="mono num nowrap">${root.overallHitRatePct !== null ? `${escapeHtml(root.overallHitRatePct)}%` : 'N/A'}</td>
+      <td class="mono num nowrap">${escapeHtml(formatUsd(root.estimatedCostUsd))}</td>
+      <td class="muted nowrap">—</td>
+    </tr>`,
+    ...subTree.children.slice(0, 20).map((c) => {
+      const label = anonymizeAgentId(c.agentId, isDemo, anonymize);
+      const flags = c.alerts.length > 0
+        ? c.alerts.map((code) => `<span class="badge ${code === 'SUBAGENT_MODEL_DRIFT' ? 'badge-danger' : 'badge-warn'}">${escapeHtml(code.replace(/^SUBAGENT_/, ''))}</span>`).join(' ')
+        : '<span class="muted">—</span>';
+      return `<tr>
+        <td class="mono nowrap"><span class="tree-branch">└</span> ${escapeHtml(label)}</td>
+        <td><span class="badge badge-neutral">Subagent</span></td>
+        <td class="mono nowrap">${escapeHtml(c.model || 'unknown')}</td>
+        <td class="mono num nowrap">${escapeHtml(c.turnCount)}</td>
+        <td class="mono num nowrap">${escapeHtml(formatTokens(c.totalTokens))}</td>
+        <td class="mono num nowrap">${c.overallHitRatePct !== null ? `${escapeHtml(c.overallHitRatePct)}%` : 'N/A'}</td>
+        <td class="mono num nowrap">${escapeHtml(formatUsd(c.estimatedCostUsd))}</td>
+        <td class="nowrap">${flags}</td>
+      </tr>`;
+    })
+  ].join('');
+
+  return `
+      <section class="section">
+        <div class="section-head">
+          <h2>Subagent Cost &amp; Cache Tree</h2>
+          <span class="section-meta">${escapeHtml(metaSummary)}</span>
+        </div>
+        ${alertsHtml}
+        <table>
+          <thead>
+            <tr>
+              <th>Node</th>
+              <th>Role</th>
+              <th>Model</th>
+              <th class="num">Turns</th>
+              <th class="num">Tokens</th>
+              <th class="num">Cache Hit</th>
+              <th class="num">Est. Ref USD</th>
+              <th>Alerts</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows}
+          </tbody>
+        </table>
+      </section>`;
+}
+
 /**
  * Generate a self-contained, offline, script-free HTML Autopsy Card from an analyzed session report.
  *
@@ -228,7 +332,9 @@ export function generateHtmlReport(report, options = {}) {
   const capabilities = report.capabilities || meta.capabilities || {};
   const totals = report.totals || {};
   const bloat = report.bloat || {};
-  const cache = report.cacheAutopsy || { hasUsageData: false, turnCount: 0, totals: {}, cliffs: [], summary: {} };
+  const cache = report.cacheAutopsy || { hasUsageData: false, turnCount: 0, totals: {}, dualTtl: null, cliffs: [], summary: {} };
+  const dualTtl = cache.dualTtl || null;
+  const subTree = report.subagentTree || null;
   const generatedAt = options.generatedAt || new Date().toISOString().slice(0, 10);
 
   const isDemo = Boolean(capabilities.demo || String(meta.filePath || '').startsWith('demo://'));
@@ -278,6 +384,11 @@ export function generateHtmlReport(report, options = {}) {
         let detail;
         if (c.cause === 'MODEL_SWITCH') {
           detail = `${c.prevModel || '?'} \u2192 ${c.model || '?'}`;
+        } else if (c.cause === 'TTL_SILENT_DOWNGRADE_1H_TO_5M') {
+          const ev = c.ttlEvidence || {};
+          const fromT = ev.prior1hTurnIndex ? `1h T${ev.prior1hTurnIndex}` : '1h';
+          const toT = ev.downgradeTurnIndex ? `5m T${ev.downgradeTurnIndex}` : '5m';
+          detail = `${fromT} \u2192 ${toT} · idle ${formatGapDuration(c.gapSec)}`;
         } else if (c.cause === 'TTL_GAP_5M') {
           detail = `idle ${formatGapDuration(c.gapSec)} (>5m TTL)`;
         } else if (c.cause === 'TTL_GAP_1H') {
@@ -640,6 +751,61 @@ export function generateHtmlReport(report, options = {}) {
     font-weight: 600;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
+  .ttl-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    background: #FAF9F6;
+    border: 1px solid #ECECE7;
+    border-radius: 10px;
+    font-size: 12px;
+  }
+  .ttl-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .ttl-key {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #8C8C84;
+  }
+  .alert-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .alert-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+    background: #FAF9F6;
+    border: 1px solid #ECECE7;
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: #3F3F3B;
+  }
+  .alert-text {
+    flex: 1;
+    min-width: 0;
+  }
+  .tree-root-row td {
+    background: #FCFBF9;
+  }
+  .tree-branch {
+    color: #A1A19A;
+    margin-right: 4px;
+  }
+  .nowrap {
+    white-space: nowrap;
+  }
   .footer {
     padding: 16px 32px;
     background: #FAF9F6;
@@ -679,6 +845,7 @@ export function generateHtmlReport(report, options = {}) {
           <div class="meta-line">
             <span class="pill pill-agent">${escapeHtml(agentBadge)}</span>
             <span class="mono">${escapeHtml(modelLabel)}</span>
+            ${meta.contextWindow ? `<span>·</span><span class="mono">${escapeHtml(formatTokens(meta.contextWindow))} ctx</span>` : ''}
             <span>·</span>
             <span class="mono">${escapeHtml(fileSizeLabel)}</span>
             ${cwdLabel ? `<span>·</span><span class="mono">${escapeHtml(cwdLabel)}</span>` : ''}
@@ -729,6 +896,7 @@ export function generateHtmlReport(report, options = {}) {
           <h2>Prompt-Cache Cliff Attribution</h2>
           <span class="section-meta">${cliffCount > 0 ? `${escapeHtml(cliffCount)} cliff(s) · ${escapeHtml(formatTokens(extraTokens))} reprocessed · T# = usage record` : 'Evidence-only root cause · T# = usage record'}</span>
         </div>
+        ${renderDualTtlBarHtml(dualTtl)}
         <table>
           <thead>
             <tr>
@@ -745,6 +913,8 @@ export function generateHtmlReport(report, options = {}) {
           </tbody>
         </table>
       </section>
+
+      ${renderSubagentTreeSectionHtml(subTree, meta, isDemo, anonymize)}
 
       <section class="section">
         <div class="section-head">
@@ -786,6 +956,9 @@ export function generateHtmlReport(report, options = {}) {
       totalTokens,
       overallHitRatePct: cache.totals?.overallHitRatePct ?? null,
       cliffCount,
+      downgradeCount: dualTtl?.downgradeCount || 0,
+      subagentCount: subTree?.subagentCount || 0,
+      hiddenSubagentTaxTokensPct: subTree?.totals?.hiddenSubagentTaxTokensPct ?? 0,
       totalExtraTokens: extraTokens,
       totalEstimatedExtraUsd: extraUsd,
       recoverableTokens: bloatTokens,

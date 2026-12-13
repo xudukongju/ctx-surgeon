@@ -14,17 +14,75 @@ export const CLAUDE_CAPABILITIES = Object.freeze({
 });
 
 /**
+ * Infer subagent relationship from Claude Code's canonical path layout:
+ * `<project>/<parentSessionId>/subagents/agent-<agentId>.jsonl`
+ * @param {string} filePath
+ */
+export function inferClaudeSubagentFromPath(filePath) {
+  if (!filePath || typeof filePath !== 'string') {
+    return { isSidechain: false, agentId: null, parentSessionId: null };
+  }
+  const normalized = filePath.replace(/\\/g, '/');
+  const m = normalized.match(/(?:^|\/)([^/]+)\/subagents\/(?:agent-)?([^/]+)\.jsonl$/i);
+  if (!m) {
+    return { isSidechain: false, agentId: null, parentSessionId: null };
+  }
+  return {
+    isSidechain: true,
+    parentSessionId: m[1] || null,
+    agentId: m[2] || null
+  };
+}
+
+/**
+ * Explicit 1M context window markers in model identifiers.
+ * Matches `[1m]`, standalone `1m` (not hyphen-bound like `gemini-4-1m`),
+ * explicit `1m-context` / `1m_context` / `1m context`, or `1000k`.
+ */
+export const MODEL_1M_WINDOW_RE = /\[1m\]|(?<![\w-])1m(?![\w-])|1m[-_ ]?context|(?<![\d])1000k\b/i;
+
+/**
+ * Resolve effective Claude context window size dynamically from observed model IDs
+ * (e.g. `[1m]`, `1m-context`, `1000k`) or observed single-turn total input tokens (>200k).
+ * @param {Iterable<string>} observedModels
+ * @param {number} maxObservedInput
+ * @returns {number}
+ */
+export function resolveClaudeContextWindow(observedModels, maxObservedInput = 0) {
+  if (Number(maxObservedInput) > 200_000) return 1_000_000;
+  if (observedModels) {
+    for (const m of observedModels) {
+      if (typeof m === 'string' && MODEL_1M_WINDOW_RE.test(m)) {
+        return 1_000_000;
+      }
+    }
+  }
+  return 200_000;
+}
+
+function parseNonNegIntOrNull(val) {
+  if (val === null || val === undefined) return null;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(0, Math.round(num));
+}
+
+/**
  * Fast metadata peek from head + tail bytes only (never full-scans large files).
  * @param {string} filePath
  */
 export async function peekClaudeSession(filePath) {
   const { size, mtimeMs, headLines, tailLines } = await peekHeadAndTail(filePath);
+  const pathSub = inferClaudeSubagentFromPath(filePath);
   let sessionId = null;
   let cwd = null;
   let model = null;
   let startedAt = null;
   let endedAt = null;
   let title = '';
+  let isSidechain = pathSub.isSidechain;
+  let agentId = pathSub.agentId;
+  let parentSessionId = pathSub.parentSessionId;
 
   for (const line of headLines) {
     try {
@@ -33,6 +91,11 @@ export async function peekClaudeSession(filePath) {
       if (!cwd && obj.cwd) cwd = obj.cwd;
       if (!startedAt && obj.timestamp) startedAt = obj.timestamp;
       if (!model && obj.message?.model) model = obj.message.model;
+      if (obj.isSidechain === true) isSidechain = true;
+      if (!agentId && (obj.agentId || obj.agent_id)) agentId = String(obj.agentId || obj.agent_id);
+      if (!parentSessionId && (obj.parentSessionId || obj.parent_session_id)) {
+        parentSessionId = String(obj.parentSessionId || obj.parent_session_id);
+      }
       if (!title && obj.type === 'user' && obj.message?.content) {
         const text = extractTextFromContent(obj.message.content);
         if (text && !text.startsWith('[ctx-surgeon trimmed:')) {
@@ -50,10 +113,20 @@ export async function peekClaudeSession(filePath) {
       if (!endedAt && obj.timestamp) endedAt = obj.timestamp;
       if (!model && obj.message?.model) model = obj.message.model;
       if (!sessionId && obj.sessionId) sessionId = obj.sessionId;
+      if (obj.isSidechain === true) isSidechain = true;
+      if (!agentId && (obj.agentId || obj.agent_id)) agentId = String(obj.agentId || obj.agent_id);
+      if (!parentSessionId && (obj.parentSessionId || obj.parent_session_id)) {
+        parentSessionId = String(obj.parentSessionId || obj.parent_session_id);
+      }
       if (endedAt && model) break;
     } catch {
       // Ignore partial tail line
     }
+  }
+
+  // If a sidechain record shares sessionId with its parent folder/session, preserve parentSessionId
+  if (isSidechain && !parentSessionId && sessionId && pathSub.parentSessionId) {
+    parentSessionId = pathSub.parentSessionId;
   }
 
   return {
@@ -68,6 +141,9 @@ export async function peekClaudeSession(filePath) {
     startedAt,
     endedAt: endedAt || new Date(mtimeMs).toISOString(),
     title: title || path.basename(filePath, '.jsonl'),
+    isSidechain,
+    agentId,
+    parentSessionId,
     capabilities: { ...CLAUDE_CAPABILITIES }
   };
 }
@@ -78,10 +154,12 @@ export async function peekClaudeSession(filePath) {
  */
 export async function parseClaudeSession(filePath) {
   const stat = await fs.promises.stat(filePath);
+  const pathSub = inferClaudeSubagentFromPath(filePath);
   const events = [];
   const compactions = [];
   const usageTurns = [];
   const usageTurnByMsgId = new Map();
+  const observedModels = new Set();
   const modifiedFiles = new Set();
   const toolCallMeta = new Map(); // tool_use_id -> { toolName, readPaths, writePaths }
 
@@ -92,21 +170,19 @@ export async function parseClaudeSession(filePath) {
   let startedAt = null;
   let endedAt = null;
   let pendingCompaction = false;
-
-  const reportedUsage = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    reasoningTokens: 0,
-    lastContextTokens: 0,
-    samples: 0
-  };
+  let isSidechain = pathSub.isSidechain;
+  let agentId = pathSub.agentId;
+  let parentSessionId = pathSub.parentSessionId;
 
   const { totalLines, invalidLines } = await streamLines(filePath, (line, lineNumber, byteLength) => {
     const obj = JSON.parse(line);
     if (!sessionId && obj.sessionId) sessionId = obj.sessionId;
     if (!cwd && obj.cwd) cwd = obj.cwd;
+    if (obj.isSidechain === true) isSidechain = true;
+    if (!agentId && (obj.agentId || obj.agent_id)) agentId = String(obj.agentId || obj.agent_id);
+    if (!parentSessionId && (obj.parentSessionId || obj.parent_session_id)) {
+      parentSessionId = String(obj.parentSessionId || obj.parent_session_id);
+    }
     if (obj.timestamp) {
       if (!startedAt) startedAt = obj.timestamp;
       endedAt = obj.timestamp;
@@ -202,6 +278,7 @@ export async function parseClaudeSession(filePath) {
     if (msg.model) {
       if (!model) model = msg.model;
       currentModel = msg.model;
+      observedModels.add(msg.model);
     }
 
     const content = msg.content;
@@ -212,15 +289,15 @@ export async function parseClaudeSession(filePath) {
       const inp = Math.max(0, Number(u.input_tokens) || 0);
       const out = Math.max(0, Number(u.output_tokens) || 0);
       const cacheRead = Math.max(0, Number(u.cache_read_input_tokens) || 0);
-      const cacheWrite = Math.max(0, Number(u.cache_creation_input_tokens) || 0);
+      const cc = u.cache_creation && typeof u.cache_creation === 'object' ? u.cache_creation : null;
+      const ephemeral5m = cc ? parseNonNegIntOrNull(cc.ephemeral_5m_input_tokens) : null;
+      const ephemeral1h = cc ? parseNonNegIntOrNull(cc.ephemeral_1h_input_tokens) : null;
+      const rawCacheWrite = Math.max(0, Number(u.cache_creation_input_tokens) || 0);
+      const ephemeralSum = (ephemeral5m ?? 0) + (ephemeral1h ?? 0);
+      const cacheWrite = rawCacheWrite > 0 ? rawCacheWrite : ephemeralSum;
+      const serviceTier = typeof u.service_tier === 'string' && u.service_tier.trim() ? u.service_tier.trim() : null;
+      const speed = typeof u.speed === 'string' && u.speed.trim() ? u.speed.trim() : null;
       const totalInput = inp + cacheRead + cacheWrite;
-
-      reportedUsage.inputTokens += inp;
-      reportedUsage.outputTokens += out;
-      reportedUsage.cacheReadTokens += cacheRead;
-      reportedUsage.cacheWriteTokens += cacheWrite;
-      reportedUsage.lastContextTokens = totalInput;
-      reportedUsage.samples++;
 
       if (totalInput > 0 || out > 0) {
         const msgId = typeof msg.id === 'string' && msg.id.length > 0 ? msg.id : null;
@@ -230,6 +307,18 @@ export async function parseClaudeSession(filePath) {
           prevTurn.cacheRead = Math.max(prevTurn.cacheRead, cacheRead);
           prevTurn.cacheCreation = Math.max(prevTurn.cacheCreation, cacheWrite);
           prevTurn.output = Math.max(prevTurn.output, out);
+          if (ephemeral5m !== null) {
+            prevTurn.ephemeral5mInputTokens = Math.max(prevTurn.ephemeral5mInputTokens ?? 0, ephemeral5m);
+          }
+          if (ephemeral1h !== null) {
+            prevTurn.ephemeral1hInputTokens = Math.max(prevTurn.ephemeral1hInputTokens ?? 0, ephemeral1h);
+          }
+          const mergedEphemeralSum = (prevTurn.ephemeral5mInputTokens ?? 0) + (prevTurn.ephemeral1hInputTokens ?? 0);
+          if (mergedEphemeralSum > prevTurn.cacheCreation) {
+            prevTurn.cacheCreation = mergedEphemeralSum;
+          }
+          if (serviceTier) prevTurn.serviceTier = serviceTier;
+          if (speed) prevTurn.speed = speed;
           prevTurn.totalInput = prevTurn.uncachedInput + prevTurn.cacheRead + prevTurn.cacheCreation;
           prevTurn.hasThinking = prevTurn.hasThinking || msgHasThinking;
           if (obj.timestamp) prevTurn.timestamp = obj.timestamp;
@@ -243,6 +332,10 @@ export async function parseClaudeSession(filePath) {
             uncachedInput: inp,
             cacheRead,
             cacheCreation: cacheWrite,
+            ephemeral5mInputTokens: ephemeral5m,
+            ephemeral1hInputTokens: ephemeral1h,
+            serviceTier,
+            speed,
             output: out,
             totalInput,
             hadCompactionBefore: pendingCompaction,
@@ -397,6 +490,29 @@ export async function parseClaudeSession(filePath) {
     }
   });
 
+  // Aggregate reportedUsage strictly from deduplicated usageTurns so streaming chunks
+  // sharing the same msg.id are never double-counted.
+  const reportedUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    lastContextTokens: 0,
+    samples: usageTurns.length
+  };
+  let maxObservedInput = 0;
+  for (const t of usageTurns) {
+    reportedUsage.inputTokens += t.uncachedInput;
+    reportedUsage.outputTokens += t.output;
+    reportedUsage.cacheReadTokens += t.cacheRead;
+    reportedUsage.cacheWriteTokens += t.cacheCreation;
+    reportedUsage.lastContextTokens = t.totalInput;
+    if (t.totalInput > maxObservedInput) maxObservedInput = t.totalInput;
+  }
+
+  const contextWindow = resolveClaudeContextWindow(observedModels, maxObservedInput);
+
   return {
     agent: 'claude',
     filePath,
@@ -406,7 +522,10 @@ export async function parseClaudeSession(filePath) {
     model,
     startedAt,
     endedAt: endedAt || new Date(stat.mtimeMs).toISOString(),
-    contextWindow: 200_000,
+    contextWindow,
+    isSidechain,
+    agentId,
+    parentSessionId,
     totalLines,
     invalidLines,
     capabilities: { ...CLAUDE_CAPABILITIES },

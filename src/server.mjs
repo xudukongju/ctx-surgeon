@@ -8,11 +8,13 @@ import { discoverSessions, getDefaultAgentRoots } from './discovery.mjs';
 import { analyzeSession, simulateTrim } from './engine/analyzer.mjs';
 import { scanTurn0Preflight } from './engine/preflight.mjs';
 import { generateHtmlReport } from './engine/report.mjs';
+import { generateMarkdownReport } from './engine/markdown-report.mjs';
+import { summarizeFleet } from './engine/fleet.mjs';
 import { forkCleanSession, archiveSnapshot } from './engine/surgeon.mjs';
 import { generateHandoffPack } from './engine/handoff.mjs';
 import { buildDemoReport } from './utils/demo.mjs';
 
-const SERVER_VERSION = '0.2.0';
+const SERVER_VERSION = '0.3.0';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = fs.realpathSync(path.join(__dirname, 'ui'));
@@ -389,14 +391,35 @@ export function createAppServer(options = {}) {
           const agent = url.searchParams.get('agent') || 'all';
           const limit = Number(url.searchParams.get('limit')) || 40;
           const sort = url.searchParams.get('sort') || 'mtime';
+          const includeSubagents = url.searchParams.get('includeSubagents') === '1' || url.searchParams.get('includeSubagents') === 'true';
           const result = await discoverSessions({
             agent,
             limit,
             sort,
+            includeSubagents,
             dir: options.defaultDir || undefined,
             homeDir: options.homeDir
           });
           return sendJson(res, 200, result);
+        }
+
+        if (pathname === '/api/summary' && method === 'GET') {
+          if (url.searchParams.has('dir')) {
+            throw new HttpError(403, 'Forbidden: client-controlled "dir" parameter is disabled over HTTP.');
+          }
+          const daysRaw = Number(url.searchParams.get('days'));
+          const days = Number.isFinite(daysRaw) && daysRaw > 0 ? Math.min(daysRaw, 365) : 7;
+          const agent = url.searchParams.get('agent') || 'all';
+          const limitRaw = Number(url.searchParams.get('limit'));
+          const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 500) : 200;
+          const summary = await summarizeFleet({
+            days,
+            agent,
+            limit,
+            dir: options.defaultDir || undefined,
+            homeDir: options.homeDir
+          });
+          return sendJson(res, 200, summary);
         }
 
         if ((pathname === '/api/analyze' || pathname === '/api/inspect') && (method === 'GET' || method === 'POST')) {
@@ -467,11 +490,25 @@ export function createAppServer(options = {}) {
           const safeFile = isDemo ? 'demo' : validateAllowedSessionFile(body.file, allowedRoots);
           const report = await cache.get(safeFile, body.gt);
           const anonymize = body.anonymize !== false;
-          const card = generateHtmlReport(report, { anonymize });
+          const format = String(body.format || 'html').toLowerCase();
+          if (format !== 'html' && format !== 'md' && format !== 'markdown') {
+            throw new HttpError(400, 'Invalid "format" parameter. Use "html" or "md".');
+          }
           const baseSlug = isDemo
             ? 'demo-orders-n-plus-one'
             : String(report.meta.agent || 'session') + '-autopsy';
+          if (format === 'md' || format === 'markdown') {
+            const md = generateMarkdownReport(report, { anonymize });
+            return sendJson(res, 200, {
+              format: 'md',
+              markdown: md.markdown,
+              filename: `${baseSlug}${anonymize ? '-anonymized' : ''}.md`,
+              stats: md.stats
+            });
+          }
+          const card = generateHtmlReport(report, { anonymize });
           return sendJson(res, 200, {
+            format: 'html',
             html: card.html,
             filename: `${baseSlug}${anonymize ? '-anonymized' : ''}.html`,
             stats: card.stats
@@ -518,10 +555,11 @@ export function createAppServer(options = {}) {
         const ext = path.extname(targetPath);
         if (safeRel === 'index.html') {
           const rawHtml = await fs.promises.readFile(targetPath, 'utf8');
-          const tokenMeta = `  <meta name="ctx-surgeon-token" content="${sessionToken}" />\n</head>`;
+          const demoMeta = options.demo ? '  <meta name="ctx-surgeon-demo" content="1" />\n' : '';
+          const tokenMeta = `  <meta name="ctx-surgeon-token" content="${sessionToken}" />\n${demoMeta}</head>`;
           const injectedHtml = rawHtml.includes('</head>')
             ? rawHtml.replace('</head>', tokenMeta)
-            : `${rawHtml}\n<meta name="ctx-surgeon-token" content="${sessionToken}" />`;
+            : `${rawHtml}\n<meta name="ctx-surgeon-token" content="${sessionToken}" />${options.demo ? '\n<meta name="ctx-surgeon-demo" content="1" />' : ''}`;
           res.writeHead(200, {
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store',

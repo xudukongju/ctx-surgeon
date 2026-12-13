@@ -3,6 +3,7 @@ import path from 'node:path';
 import { estimateTokens, estimateValueTokens } from '../utils/tokens.mjs';
 import { makeSafePreview, redactSecrets } from '../utils/redact.mjs';
 import { extractToolFilePaths, extractTextFromContent, peekHeadAndTail, streamLines } from '../utils/files.mjs';
+import { MODEL_1M_WINDOW_RE } from './claude.mjs';
 
 export const KIKI_CAPABILITIES = Object.freeze({
   forkTrim: false,
@@ -13,21 +14,86 @@ export const KIKI_CAPABILITIES = Object.freeze({
 });
 
 /**
+ * Extract stable Kiki session & subagent identity from a wire.jsonl path.
+ * Supports:
+ * - Two-layer Kiki home layout: `.../sessions/<wd_slug>/session_<uuid>/agents/<agentDir>/wire.jsonl`
+ * - Legacy flat layout: `.../sessions/<session_id>/agents/<agentDir>/wire.jsonl`
+ * - Standalone fixtures: `.../session_<uuid>/wire.jsonl` or `.../<dir>/wire.jsonl`
+ *
+ * When `<agentDir>` is present and not `'main'`, marks the log as a sidechain subagent
+ * with unique `sessionId = `${parentSessionId}:${agentDir}`` so subagents never collide
+ * with their parent or across sessions.
+ *
+ * @param {string} filePath
+ */
+export function inferKikiSessionIdentity(filePath) {
+  const normalized = String(filePath || '').replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  const fileName = parts[parts.length - 1] || '';
+  const dirParts = fileName.endsWith('.jsonl') ? parts.slice(0, -1) : parts;
+
+  let agentDir = null;
+  let sessionSeg = null;
+  let agentsRootDir = null;
+
+  if (dirParts.length >= 2 && dirParts[dirParts.length - 2] === 'agents') {
+    const agentsIdx = dirParts.length - 2;
+    agentDir = dirParts[dirParts.length - 1] || null;
+
+    // Prefer an explicit `session_*` ancestor before `agents/`
+    for (let i = agentsIdx - 1; i >= 0; i--) {
+      if (dirParts[i].startsWith('session_')) {
+        sessionSeg = dirParts[i];
+        break;
+      }
+    }
+    // Fallback to the immediate segment before `agents/` (handles legacy `sessions/<id>/agents/...`)
+    if (!sessionSeg && agentsIdx >= 1) {
+      sessionSeg = dirParts[agentsIdx - 1];
+    }
+
+    const resolved = path.resolve(filePath);
+    agentsRootDir = path.dirname(path.dirname(resolved));
+  } else {
+    for (let i = dirParts.length - 1; i >= 0; i--) {
+      if (dirParts[i].startsWith('session_')) {
+        sessionSeg = dirParts[i];
+        break;
+      }
+    }
+    if (!sessionSeg) {
+      sessionSeg = dirParts[dirParts.length - 1] || 'kiki-session';
+    }
+  }
+
+  const isSidechain = Boolean(agentDir && agentDir !== 'main');
+  const parentSessionId = isSidechain ? sessionSeg : null;
+  const agentId = isSidechain ? agentDir : null;
+  const sessionId = isSidechain ? `${sessionSeg}:${agentDir}` : sessionSeg;
+
+  return {
+    sessionId,
+    isSidechain,
+    agentId,
+    parentSessionId,
+    agentDir,
+    agentsRootDir
+  };
+}
+
+/**
  * Fast metadata peek for Kiki wire.jsonl files.
  * @param {string} filePath
  */
 export async function peekKikiSession(filePath) {
   const { size, mtimeMs, headLines, tailLines } = await peekHeadAndTail(filePath, 24576, 16384);
-  let sessionId = null;
+  const identity = inferKikiSessionIdentity(filePath);
+  const sessionId = identity.sessionId;
   let cwd = null;
   let model = null;
   let startedAt = null;
   let endedAt = null;
   let title = '';
-
-  // Infer session directory ID from .../sessions/<session_id>/agents/main/wire.jsonl
-  const match = filePath.match(/sessions[\\/]([^\\/]+)[\\/]agents[\\/]/);
-  if (match) sessionId = match[1];
 
   for (const line of headLines) {
     try {
@@ -72,11 +138,14 @@ export async function peekKikiSession(filePath) {
     fileName: path.basename(filePath),
     fileSize: size,
     mtimeMs,
-    sessionId: sessionId || path.basename(path.dirname(filePath)),
+    sessionId,
     cwd,
     model,
     startedAt,
     endedAt: endedAt || new Date(mtimeMs).toISOString(),
+    isSidechain: identity.isSidechain,
+    agentId: identity.agentId,
+    parentSessionId: identity.parentSessionId,
     title: title || sessionId || 'wire.jsonl',
     capabilities: { ...KIKI_CAPABILITIES }
   };
@@ -93,11 +162,13 @@ export async function parseKikiSession(filePath) {
   const events = [];
   const compactions = [];
   const usageTurns = [];
+  const usageTurnById = new Map();
+  const observedModels = new Set();
   const modifiedFiles = new Set();
   const toolCallMeta = new Map(); // toolCallId -> { toolName, readPaths, writePaths }
 
-  const sidMatch = filePath.match(/sessions[\\/]([^\\/]+)[\\/]agents[\\/]/);
-  const sessionId = sidMatch ? sidMatch[1] : path.basename(path.dirname(filePath));
+  const identity = inferKikiSessionIdentity(filePath);
+  const sessionId = identity.sessionId;
 
   let cwd = null;
   let model = null;
@@ -106,16 +177,9 @@ export async function parseKikiSession(filePath) {
   let endedAt = null;
   let pendingCompaction = false;
   let hasThinkingSinceUsage = false;
-
-  const reportedUsage = {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    reasoningTokens: 0,
-    lastContextTokens: 0,
-    samples: 0
-  };
+  let lastUsageSig = null;
+  let lastUsageSource = null;
+  let lastMeasuredContextTokens = 0;
 
   const { totalLines, invalidLines } = await streamLines(filePath, (line, lineNumber, byteLength) => {
     const obj = JSON.parse(line);
@@ -212,43 +276,85 @@ export async function parseKikiSession(filePath) {
         model = explicitModel;
         currentModel = explicitModel;
       }
+      if (turnModel) observedModels.add(turnModel);
+
       const inputOther = Math.max(0, Number(u.inputOther ?? u.input_other) || 0);
       const cacheRead = Math.max(0, Number(u.inputCacheRead ?? u.input_cache_read) || 0);
-      const cacheWrite = Math.max(0, Number(u.inputCacheCreation ?? u.input_cache_creation) || 0);
+      const cc = u.cache_creation || u.cacheCreation || null;
+      const ephemeral5m = cc && cc.ephemeral_5m_input_tokens != null
+        ? Math.max(0, Number(cc.ephemeral_5m_input_tokens) || 0)
+        : null;
+      const ephemeral1h = cc && cc.ephemeral_1h_input_tokens != null
+        ? Math.max(0, Number(cc.ephemeral_1h_input_tokens) || 0)
+        : null;
+      const rawCacheWrite = Math.max(0, Number(u.inputCacheCreation ?? u.input_cache_creation) || 0);
+      const cacheWrite = rawCacheWrite > 0 ? rawCacheWrite : ((ephemeral5m ?? 0) + (ephemeral1h ?? 0));
       const out = Math.max(0, Number(u.output) || 0);
       const totalInput = inputOther + cacheRead + cacheWrite;
-
-      reportedUsage.inputTokens += inputOther;
-      reportedUsage.outputTokens += out;
-      reportedUsage.cacheReadTokens += cacheRead;
-      reportedUsage.cacheWriteTokens += cacheWrite;
-      reportedUsage.lastContextTokens = totalInput;
-      reportedUsage.samples++;
+      const source = type === 'usage.record' ? 'kiki.usage.record' : 'kiki.status_update';
+      const usageSig = `${inputOther}:${cacheRead}:${cacheWrite}:${out}`;
 
       if (totalInput > 0 || out > 0) {
-        usageTurns.push({
-          turnIndex: usageTurns.length + 1,
-          lineNumber,
-          timestamp: ts,
-          model: turnModel,
-          uncachedInput: inputOther,
-          cacheRead,
-          cacheCreation: cacheWrite,
-          output: out,
-          totalInput,
-          hadCompactionBefore: pendingCompaction,
-          hasThinking: hasThinkingSinceUsage,
-          source: type === 'usage.record' ? 'kiki.usage.record' : 'kiki.status_update'
-        });
-        pendingCompaction = false;
-        hasThinkingSinceUsage = false;
+        const usageId = [
+          envelope.requestId,
+          envelope.request_id,
+          envelope.messageId,
+          envelope.message_id,
+          envelope.stepId,
+          envelope.step_id,
+          envelope.payload?.request_id
+        ].find((v) => typeof v === 'string' && v.length > 0) || null;
+
+        if (usageId && usageTurnById.has(usageId)) {
+          const prevTurn = usageTurns[usageTurnById.get(usageId)];
+          prevTurn.uncachedInput = Math.max(prevTurn.uncachedInput, inputOther);
+          prevTurn.cacheRead = Math.max(prevTurn.cacheRead, cacheRead);
+          prevTurn.cacheCreation = Math.max(prevTurn.cacheCreation, cacheWrite);
+          prevTurn.output = Math.max(prevTurn.output, out);
+          if (ephemeral5m !== null) {
+            prevTurn.ephemeral5mInputTokens = Math.max(prevTurn.ephemeral5mInputTokens ?? 0, ephemeral5m);
+          }
+          if (ephemeral1h !== null) {
+            prevTurn.ephemeral1hInputTokens = Math.max(prevTurn.ephemeral1hInputTokens ?? 0, ephemeral1h);
+          }
+          prevTurn.totalInput = prevTurn.uncachedInput + prevTurn.cacheRead + prevTurn.cacheCreation;
+          prevTurn.hasThinking = prevTurn.hasThinking || hasThinkingSinceUsage;
+          if (ts) prevTurn.timestamp = ts;
+          if (turnModel) prevTurn.model = turnModel;
+        } else if (!usageId && lastUsageSig === usageSig && lastUsageSource && lastUsageSource !== source) {
+          // Deduplicate paired usage.record + StatusUpdate echoing the identical usage snapshot
+          lastUsageSource = source;
+        } else {
+          const turn = {
+            turnIndex: usageTurns.length + 1,
+            lineNumber,
+            timestamp: ts,
+            model: turnModel,
+            uncachedInput: inputOther,
+            cacheRead,
+            cacheCreation: cacheWrite,
+            ephemeral5mInputTokens: ephemeral5m,
+            ephemeral1hInputTokens: ephemeral1h,
+            output: out,
+            totalInput,
+            hadCompactionBefore: pendingCompaction,
+            hasThinking: hasThinkingSinceUsage,
+            source
+          };
+          if (usageId) usageTurnById.set(usageId, usageTurns.length);
+          usageTurns.push(turn);
+          pendingCompaction = false;
+          hasThinkingSinceUsage = false;
+          lastUsageSig = usageSig;
+          lastUsageSource = source;
+        }
       }
       return;
     }
 
     if (type === 'token_counting.measured') {
       if (typeof obj.tokens === 'number' && obj.tokens > 0) {
-        reportedUsage.lastContextTokens = obj.tokens;
+        lastMeasuredContextTokens = obj.tokens;
       }
       return;
     }
@@ -401,6 +507,33 @@ export async function parseKikiSession(filePath) {
     }
   });
 
+  const reportedUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    lastContextTokens: 0,
+    samples: usageTurns.length
+  };
+  let maxObservedInput = lastMeasuredContextTokens || 0;
+  for (const t of usageTurns) {
+    reportedUsage.inputTokens += t.uncachedInput;
+    reportedUsage.outputTokens += t.output;
+    reportedUsage.cacheReadTokens += t.cacheRead;
+    reportedUsage.cacheWriteTokens += t.cacheCreation;
+    reportedUsage.lastContextTokens = t.totalInput;
+    if (t.totalInput > maxObservedInput) maxObservedInput = t.totalInput;
+  }
+  if (lastMeasuredContextTokens > 0) {
+    reportedUsage.lastContextTokens = lastMeasuredContextTokens;
+  }
+
+  let contextWindow = 200_000;
+  if (maxObservedInput > 200_000 || [...observedModels].some((m) => MODEL_1M_WINDOW_RE.test(String(m)))) {
+    contextWindow = 1_000_000;
+  }
+
   return {
     agent: 'kiki',
     filePath,
@@ -410,7 +543,10 @@ export async function parseKikiSession(filePath) {
     model,
     startedAt,
     endedAt: endedAt || new Date(stat.mtimeMs).toISOString(),
-    contextWindow: 200_000,
+    contextWindow,
+    isSidechain: identity.isSidechain,
+    agentId: identity.agentId,
+    parentSessionId: identity.parentSessionId,
     totalLines,
     invalidLines,
     capabilities: { ...KIKI_CAPABILITIES },
